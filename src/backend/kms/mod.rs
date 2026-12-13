@@ -1158,11 +1158,9 @@ impl KmsGuard<'_> {
                     .ok_or(anyhow::anyhow!("Unable to find matching mode"))?;
 
                 if !test_only {
-                    if surface.shows_tile()
-                        && let Some(compositor) = drm.compositors().get(crtc)
-                    {
-                        // The compositor of a tile does not read scale and transform
-                        // from its output, which advertises the whole combined mode.
+                    if let Some(compositor) = drm.compositors().get(crtc) {
+                        // Refresh the static source on rotation and restore the
+                        // automatic source when a tile group dissolves.
                         compositor
                             .lock()
                             .unwrap()

@@ -421,11 +421,6 @@ impl Surface {
         }
     }
 
-    /// Whether the CRTC of this surface shows less than the mode of its output.
-    pub fn shows_tile(&self) -> bool {
-        self.output.tile_group().is_some()
-    }
-
     /// Brings the tile group state of the surface thread up to date.
     pub fn update_tile(&mut self) {
         let tile = TileRenderInfo::for_output(&self.output);

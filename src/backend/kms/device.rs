@@ -367,7 +367,11 @@ impl State {
                 let tiles = device.inner.rebuild_tile_groups(device.drm.device_mut())?;
                 outputs_added.retain(|output| !output.is_tile_member());
                 outputs_removed.extend(tiles.hidden);
-                outputs_added.extend(tiles.exposed);
+                for output in tiles.exposed {
+                    if !outputs_added.contains(&output) {
+                        outputs_added.push(output);
+                    }
+                }
             }
         }
 
@@ -475,6 +479,7 @@ impl State {
 
             let connectors = new_device.enumerate_surfaces()?.added;
             let mut outputs_added = Vec::new();
+            let tiles;
             let mut w = self.common.shell.read().global_space().size.w as u32;
 
             {
@@ -581,20 +586,21 @@ impl State {
                 }
 
                 // Tiles of one panel are combined before any of them is exposed.
-                new_device
+                tiles = new_device
                     .inner
                     .rebuild_tile_groups(new_device.drm.device_mut())?;
                 outputs_added.retain(|output| !output.is_tile_member());
+                outputs_added.extend(tiles.exposed);
             }
 
             self.common
                 .output_configuration_state
-                .remove_heads(old_state.outputs.values());
+                .remove_heads(old_state.outputs.values().chain(&tiles.hidden));
             self.common
                 .output_configuration_state
                 .add_heads(outputs_added.iter());
 
-            for output in old_state.outputs.values() {
+            for output in old_state.outputs.values().chain(&tiles.hidden) {
                 self.common.remove_output(output);
             }
 
@@ -1127,12 +1133,24 @@ impl InnerDevice {
             let previous = tile::tile_state(&output);
             let state = states.remove(&conn).unwrap_or(TileState::None);
             if state == previous {
+                if let TileState::Group(group) = &state {
+                    populate_combined_modes(drm, &output, conn, group)?;
+                }
                 continue;
+            }
+            if let TileState::Group(group) = &previous {
+                log_tile_group("Dissolving tile group", group);
             }
             tile::set_tile_state(&output, state.clone());
 
             match &state {
-                TileState::Group(group) => populate_combined_modes(drm, &output, conn, group)?,
+                TileState::Group(group) => {
+                    populate_combined_modes(drm, &output, conn, group)?;
+                    log_tile_group("Combining tiles into one output", group);
+                    if matches!(previous, TileState::Member { .. }) {
+                        changes.exposed.push(output);
+                    }
+                }
                 TileState::Member { .. } => {
                     if !matches!(previous, TileState::Member { .. }) {
                         changes.hidden.push(output);
@@ -1143,7 +1161,9 @@ impl InnerDevice {
                     let position = output.config().position;
                     populate_modes(drm, &output, conn, true, position)
                         .with_context(|| "Failed to enumerate connector modes")?;
-                    changes.exposed.push(output);
+                    if matches!(previous, TileState::Member { .. }) {
+                        changes.exposed.push(output);
+                    }
                 }
             }
         }
@@ -1403,10 +1423,10 @@ fn populate_modes(
 ) -> Result<()> {
     let conn_info = drm.get_connector(conn, false)?;
     let max_bpc = drm_helpers::get_max_bpc(drm, conn)?.map(|(_val, range)| range.end.min(16));
-    // The modes of a combined output are the combined modes of its tile group, not
-    // those of the connector.
-    if let Some(group) = output.tile_group() {
-        return populate_combined_modes(drm, output, conn, &group);
+    // The old group may already have lost a connector. Rebuild its modes
+    // after enumeration, when we know which connectors are still present.
+    if output.tile_group().is_some() {
+        return Ok(());
     }
     let Some(mode) = conn_info
         .modes()
@@ -1478,6 +1498,21 @@ fn populate_modes(
     Ok(())
 }
 
+fn log_tile_group(message: &str, group: &tile::TileGroup) {
+    let connectors = group
+        .tiles
+        .iter()
+        .map(|tile| {
+            tile.output
+                .upgrade()
+                .map(|output| output.name())
+                .unwrap_or_else(|| format!("{:?}", tile.connector))
+        })
+        .collect::<Vec<_>>();
+    let size = group.size();
+    info!(?connectors, "{message} ({}x{})", size.w, size.h);
+}
+
 /// Groups connectors by the tile group they report and validates every group.
 ///
 /// Returns the role each connector takes in a valid group that has at least one
@@ -1515,7 +1550,6 @@ fn grouped_tiles(
             continue;
         };
 
-        info!(?names, "Combining tiles into one output");
         let primary = group.tiles[0].output.clone();
         for tile in group.tiles.iter() {
             states.insert(

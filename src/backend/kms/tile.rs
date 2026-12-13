@@ -381,10 +381,6 @@ pub fn with_tile_mode(group: &TileGroup, config: &OutputConfig) -> OutputConfig 
 /// alone as combining doesn't change the density of the panel.
 pub fn without_tile_mode(output: &Output, group: &TileGroup, config: &mut OutputConfig) {
     let size = group.size();
-    if config.mode.0 == (size.w, size.h) {
-        return;
-    }
-
     let combined = output.modes();
     let refresh = config.mode.1.filter(|refresh| {
         combined.contains(
