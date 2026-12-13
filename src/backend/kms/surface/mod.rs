@@ -916,9 +916,14 @@ impl SurfaceThreadState {
         // finish tracy frame
         let _ = self.vblank_frame.take();
 
-        // mark last frame completed
-        if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) =
-            compositor.frame_submitted()
+        // Each CRTC needs its own timing samples even when only the primary
+        // sends feedback to clients.
+        let submitted = compositor.frame_submitted();
+        if let Ok(Some(_)) = &submitted {
+            self.timings
+                .presented(presentation_time.map(Into::into).unwrap_or(now));
+        }
+        if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) = submitted
             && drives_content_output
         {
             let name = self.output.name();
@@ -994,8 +999,6 @@ impl SurfaceThreadState {
             self.last_sequence = Some(sequence);
 
             feedback.presented(clock, refresh, sequence as u64, flags);
-
-            self.timings.presented(clock);
 
             while let Ok(pending_image_copy_data) = frames.recv() {
                 pending_image_copy_data.send_success_when_ready(
