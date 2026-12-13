@@ -148,7 +148,8 @@ fn parse_combine_outputs(value: &str) -> Option<TileSource> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
     pub connector: connector::Handle,
-    pub output: Output,
+    // The primary owns the group through its user data. Never retain it here.
+    pub output: WeakOutput,
     /// Column of the tile within the panel, starting at 0.
     pub h_loc: u32,
     /// Row of the tile within the panel, starting at 0.
@@ -161,7 +162,7 @@ pub struct TileGroup {
     /// Pixel size of every tile.
     pub tile_size: Size<i32, Physical>,
     /// All tiles of the panel in row-major order, so the one at `(0, 0)` is first.
-    pub tiles: Vec<Tile>,
+    pub tiles: std::sync::Arc<[Tile]>,
 }
 
 impl TileGroup {
@@ -210,7 +211,7 @@ impl TileGroup {
             }
             group.push(Tile {
                 connector,
-                output,
+                output: output.downgrade(),
                 h_loc: info.loc_h_tile,
                 v_loc: info.loc_v_tile,
             });
@@ -219,7 +220,7 @@ impl TileGroup {
 
         Some(TileGroup {
             tile_size: origin.size,
-            tiles: group,
+            tiles: group.into(),
         })
     }
 
@@ -324,10 +325,10 @@ pub fn combine_modes(tiles: &[Vec<TileMode>], group: &TileGroup) -> Vec<Mode> {
 /// The combined modes of `group`, read from its connectors.
 pub fn combined_modes(drm: &impl ControlDevice, group: &TileGroup) -> Result<Vec<Mode>> {
     let mut tiles = Vec::with_capacity(group.tiles.len());
-    for tile in &group.tiles {
+    for tile in group.tiles.iter() {
         let modes = drm
             .get_connector(tile.connector, false)
-            .with_context(|| format!("Failed to query modes of {}", tile.output.name()))?
+            .with_context(|| format!("Failed to query modes of {:?}", tile.connector))?
             .modes()
             .iter()
             .map(|mode| {
@@ -732,7 +733,7 @@ mod test {
             square
                 .tiles
                 .iter()
-                .map(|tile| tile.output.clone())
+                .map(|tile| tile.output.upgrade().unwrap())
                 .collect::<Vec<_>>(),
             [origin, right, bottom, corner]
         );
@@ -919,6 +920,16 @@ mod test {
         set_tile_state(&right, TileState::None);
         assert_eq!(tile_state(&right), TileState::None);
         assert!(TileRenderInfo::for_output(&right).is_none());
+    }
+
+    #[test]
+    fn group_does_not_keep_unplugged_outputs_alive() {
+        let origin = output("DP-1");
+        let right = output("DP-2");
+        set_tile_state(&origin, TileState::Group(pair(&origin, &right)));
+        let weak = origin.downgrade();
+        drop(origin);
+        assert!(!weak.is_alive());
     }
 
     #[test]

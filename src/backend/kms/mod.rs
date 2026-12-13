@@ -919,7 +919,9 @@ impl KmsGuard<'_> {
             }
             let primary = output.config().clone();
             for member in &group.tiles[1..] {
-                tile::derive_member_config(&group, &mut member.output.config_mut(), &primary);
+                if let Some(output) = member.output.upgrade() {
+                    tile::derive_member_config(&group, &mut output.config_mut(), &primary);
+                }
             }
         }
     }

@@ -1517,11 +1517,11 @@ fn grouped_tiles(
 
         info!(?names, "Combining tiles into one output");
         let primary = group.tiles[0].output.clone();
-        for tile in &group.tiles {
+        for tile in group.tiles.iter() {
             states.insert(
                 tile.connector,
                 TileState::Member {
-                    primary: primary.downgrade(),
+                    primary: primary.clone(),
                     h_loc: tile.h_loc,
                     v_loc: tile.v_loc,
                 },
