@@ -24,7 +24,9 @@ use smithay::{
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{glow::GlowRenderer, multigpu::GpuManager},
+        renderer::{
+            element::utils::RelocateRenderElement, glow::GlowRenderer, multigpu::GpuManager,
+        },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
@@ -43,7 +45,7 @@ use smithay::{
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
         wayland_server::{Client, DisplayHandle},
     },
-    utils::{Clock, DevPath, Monotonic, Size},
+    utils::{Clock, DevPath, Monotonic, Size, Time},
     wayland::{
         dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
@@ -65,11 +67,46 @@ mod device;
 mod drm_helpers;
 pub mod render;
 mod surface;
+pub(crate) mod tile;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
 
-use super::render::{CLEAR_COLOR, CursorMode, output_elements};
+use super::render::{
+    CLEAR_COLOR, CursorMode, GlMultiRenderer, element::CosmicElement, output_elements,
+};
+
+/// Mode changes and plane reconfiguration can cause an immediate repaint
+/// outside the surface thread. Use the same scene and tile origin there.
+fn crtc_elements<'a>(
+    node: &DrmNode,
+    renderer: &mut GlMultiRenderer<'a>,
+    shell: &Arc<parking_lot::RwLock<Shell>>,
+    now: Time<Monotonic>,
+    output: &Output,
+) -> Result<Vec<RelocateRenderElement<CosmicElement<GlMultiRenderer<'a>>>>> {
+    let tile = tile::TileRenderInfo::for_output(output);
+    let panel = tile.as_ref().map_or(output, |tile| &tile.output);
+    let origin = tile
+        .as_ref()
+        .map(|tile| tile.region(panel.current_transform()).loc)
+        .unwrap_or_default();
+    let elements = output_elements(
+        Some(node),
+        renderer,
+        shell,
+        now,
+        panel,
+        CursorMode::All,
+        None,
+        None,
+    )
+    .context("Failed to render outputs")?;
+    Ok(elements
+        .into_iter()
+        .map(|element| tile::relocate(element, origin))
+        .collect())
+}
 
 #[derive(Debug)]
 pub struct KmsState {
@@ -791,7 +828,7 @@ impl KmsState {
             .drm_devices
             .values()
             .flat_map(|d| d.inner.surfaces.values())
-            .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
+            .filter(|s| s.draws_output(output))
         {
             surface.schedule_render();
         }
@@ -895,9 +932,33 @@ impl KmsGuard<'_> {
             .drm_devices
             .values()
             .flat_map(|d| d.inner.surfaces.values())
-            .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
+            .filter(|s| s.draws_output(output))
         {
             surface.schedule_render();
+        }
+    }
+
+    /// Makes every tile that is not shown to clients follow the output standing for
+    /// its panel.
+    pub fn sync_tile_configs(&mut self) {
+        for output in self
+            .drm_devices
+            .values()
+            .flat_map(|device| device.inner.outputs.values())
+        {
+            let Some(group) = tile::tile_group(output) else {
+                continue;
+            };
+            {
+                let mut config = output.config_mut();
+                tile::without_tile_mode(output, &group, &mut config);
+            }
+            let primary = output.config().clone();
+            for member in &group.tiles[1..] {
+                if let Some(output) = member.output.upgrade() {
+                    tile::derive_member_config(&group, &mut output.config_mut(), &primary);
+                }
+            }
         }
     }
 
@@ -994,7 +1055,7 @@ impl KmsGuard<'_> {
             //  even if another configuration could potentially enable more outputs
 
             let res_handles = device.drm.device().resource_handles()?;
-            let free_crtcs = res_handles
+            let mut free_crtcs = res_handles
                 .crtcs()
                 .iter()
                 .filter(|crtc| {
@@ -1035,7 +1096,7 @@ impl KmsGuard<'_> {
                     .flat_map(|encoder_handle| device.drm.device().get_encoder(*encoder_handle))
                 {
                     for crtc in res_handles.filter_crtcs(encoder_info.possible_crtcs()) {
-                        if free_crtcs.contains(&crtc) {
+                        if free_crtcs.remove(&crtc) {
                             new_pairings.insert(conn, crtc);
                             break 'outer;
                         }
@@ -1109,7 +1170,7 @@ impl KmsGuard<'_> {
 
             // reconfigure existing
             for (crtc, surface) in device.inner.surfaces.iter_mut() {
-                let output_config = CompOutputConfig(surface.output.config());
+                let output_config = CompOutputConfig(surface.output_config());
 
                 let drm = &mut device.drm;
                 let conn = surface.connector;
@@ -1133,6 +1194,15 @@ impl KmsGuard<'_> {
                     .ok_or(anyhow::anyhow!("Unable to find matching mode"))?;
 
                 if !test_only {
+                    if let Some(compositor) = drm.compositors().get(crtc) {
+                        // Refresh the static source on rotation and restore the
+                        // automatic source when a tile group dissolves.
+                        compositor
+                            .lock()
+                            .unwrap()
+                            .set_output_mode_source(surface.output_mode_source());
+                    }
+
                     if !surface.is_active() {
                         let mut planes = drm
                             .device()
@@ -1171,17 +1241,13 @@ impl KmsGuard<'_> {
 
                             let mut elements = DrmOutputRenderElements::default();
                             for (crtc, output) in output_map.iter() {
-                                let output_elements = output_elements(
-                                    Some(&device.inner.render_node),
+                                let output_elements = crtc_elements(
+                                    &device.inner.render_node,
                                     &mut renderer,
                                     &shell,
                                     now,
                                     output,
-                                    CursorMode::All,
-                                    None,
-                                    None,
-                                )
-                                .with_context(|| "Failed to render outputs")?;
+                                )?;
 
                                 elements.add_output(crtc, CLEAR_COLOR, output_elements);
                             }
@@ -1191,7 +1257,7 @@ impl KmsGuard<'_> {
                                     *crtc,
                                     *mode,
                                     &[conn],
-                                    &surface.output,
+                                    surface.output_mode_source(),
                                     Some(planes.clone()),
                                     &mut renderer,
                                     &elements,
@@ -1254,6 +1320,12 @@ impl KmsGuard<'_> {
                             surface.use_adaptive_sync(AdaptiveSync::Disabled);
                             surface.output.config_mut().vrr = AdaptiveSync::Disabled;
                             surface.output.set_adaptive_sync(AdaptiveSync::Disabled);
+                            // A combined output can only use adaptive sync if every
+                            // tile can.
+                            if let Some(primary) = surface.output.tile_primary() {
+                                primary.config_mut().vrr = AdaptiveSync::Disabled;
+                                primary.set_adaptive_sync(AdaptiveSync::Disabled);
+                            }
                         }
                     } else {
                         let vrr = output_config.0.vrr;
@@ -1282,17 +1354,13 @@ impl KmsGuard<'_> {
 
                         let mut elements = DrmOutputRenderElements::default();
                         for (crtc, output) in output_map.iter() {
-                            let output_elements = output_elements(
-                                Some(&device.inner.render_node),
+                            let output_elements = crtc_elements(
+                                &device.inner.render_node,
                                 &mut renderer,
                                 &shell,
                                 now,
                                 output,
-                                CursorMode::All,
-                                None,
-                                None,
-                            )
-                            .with_context(|| "Failed to render outputs")?;
+                            )?;
 
                             elements.add_output(crtc, CLEAR_COLOR, output_elements);
                         }
@@ -1300,6 +1368,20 @@ impl KmsGuard<'_> {
                         drm.use_mode(&surface.crtc, *mode, &mut renderer, &elements)
                             .context("Failed to apply new mode")?;
                     }
+                }
+            }
+
+            // Tiles of a combined output that cannot use adaptive sync switched their
+            // output off above. The remaining tiles have to follow.
+            for surface in device.inner.surfaces.values_mut() {
+                if surface.output.adaptive_sync() != AdaptiveSync::Disabled
+                    && surface
+                        .output
+                        .tile_primary()
+                        .is_some_and(|primary| primary.adaptive_sync() == AdaptiveSync::Disabled)
+                {
+                    surface.use_adaptive_sync(AdaptiveSync::Disabled);
+                    surface.output.set_adaptive_sync(AdaptiveSync::Disabled);
                 }
             }
 
@@ -1327,17 +1409,13 @@ impl KmsGuard<'_> {
 
                 let mut elements = DrmOutputRenderElements::default();
                 for (crtc, output) in output_map.iter() {
-                    let output_elements = output_elements(
-                        Some(&device.inner.render_node),
+                    let output_elements = crtc_elements(
+                        &device.inner.render_node,
                         &mut renderer,
                         &shell,
                         now,
                         output,
-                        CursorMode::All,
-                        None,
-                        None,
-                    )
-                    .with_context(|| "Failed to render outputs")?;
+                    )?;
 
                     elements.add_output(crtc, CLEAR_COLOR, output_elements);
                 }

@@ -534,6 +534,11 @@ impl LockedBackend<'_> {
     ) -> Result<(), anyhow::Error> {
         let all_outputs = self.all_outputs();
 
+        // Tiles that are not shown to clients follow the output standing for their panel.
+        if let LockedBackend::Kms(state) = self {
+            state.sync_tile_configs();
+        }
+
         // update outputs, so that `OutputModeSource`s are correct
         for output in &all_outputs {
             // apply to Output
@@ -542,7 +547,8 @@ impl LockedBackend<'_> {
                     .user_data()
                     .get::<RefCell<OutputConfig>>()
                     .unwrap()
-                    .borrow(),
+                    .borrow()
+                    .clone(),
             );
 
             let mode = Some(final_config.output_mode()).filter(|m| match output.current_mode() {
@@ -593,8 +599,9 @@ impl LockedBackend<'_> {
                 _ => None,
             });
 
+            // Tiles that are not shown to clients have no workspaces of their own.
             match final_config.enabled {
-                OutputState::Enabled => {
+                OutputState::Enabled if output.tile_primary().is_none() => {
                     let shell = &mut *shell_ref;
                     shell
                         .workspaces

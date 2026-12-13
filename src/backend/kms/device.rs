@@ -3,7 +3,7 @@
 use crate::{
     backend::{
         kms::render::gles::GbmGlowBackend,
-        render::{CLEAR_COLOR, CursorMode, GlMultiRenderer, init_shaders, output_elements},
+        render::{CLEAR_COLOR, GlMultiRenderer, init_shaders},
     },
     config::{CompTransformDef, EdidProduct, ScreenFilter},
     shell::Shell,
@@ -48,7 +48,7 @@ use smithay::{
         drm_syncobj::supports_syncobj_eventfd,
     },
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use wayland_backend::server::ClientId;
 
 use std::{
@@ -63,7 +63,11 @@ use std::{
     time::Duration,
 };
 
-use super::{drm_helpers, surface::Surface};
+use super::{
+    drm_helpers,
+    surface::Surface,
+    tile::{self, TileInfo, TileState},
+};
 
 #[derive(Debug)]
 pub struct EGLInternals {
@@ -269,6 +273,10 @@ impl State {
 
             // TODO atomic commit all surfaces together and drop surfaces, if it fails due to bandwidth
 
+            // Tiles of one panel are combined before any of them is exposed.
+            device.inner.rebuild_tile_groups(device.drm.device_mut())?;
+            wl_outputs.retain(|output| !output.is_tile_member());
+
             let kms = self.backend.kms();
             kms.drm_devices.insert(device.inner.dev_node, device);
         }
@@ -352,6 +360,16 @@ impl State {
                         Err(err) => {
                             warn!(?err, "Failed to initialize output, skipping");
                         }
+                    }
+                }
+
+                // Tiles of one panel are combined before any of them is exposed.
+                let tiles = device.inner.rebuild_tile_groups(device.drm.device_mut())?;
+                outputs_added.retain(|output| !output.is_tile_member());
+                outputs_removed.extend(tiles.hidden);
+                for output in tiles.exposed {
+                    if !outputs_added.contains(&output) {
+                        outputs_added.push(output);
                     }
                 }
             }
@@ -461,6 +479,7 @@ impl State {
 
             let connectors = new_device.enumerate_surfaces()?.added;
             let mut outputs_added = Vec::new();
+            let tiles;
             let mut w = self.common.shell.read().global_space().size.w as u32;
 
             {
@@ -565,16 +584,23 @@ impl State {
                         }
                     }
                 }
+
+                // Tiles of one panel are combined before any of them is exposed.
+                tiles = new_device
+                    .inner
+                    .rebuild_tile_groups(new_device.drm.device_mut())?;
+                outputs_added.retain(|output| !output.is_tile_member());
+                outputs_added.extend(tiles.exposed);
             }
 
             self.common
                 .output_configuration_state
-                .remove_heads(old_state.outputs.values());
+                .remove_heads(old_state.outputs.values().chain(&tiles.hidden));
             self.common
                 .output_configuration_state
                 .add_heads(outputs_added.iter());
 
-            for output in old_state.outputs.values() {
+            for output in old_state.outputs.values().chain(&tiles.hidden) {
                 self.common.remove_output(output);
             }
 
@@ -669,6 +695,16 @@ impl State {
 pub struct OutputChanges {
     pub added: Vec<(connector::Handle, Option<crtc::Handle>)>,
     pub removed: Vec<connector::Handle>,
+}
+
+/// Outputs whose role changed when the tile groups of a device were rebuilt.
+#[derive(Debug, Default)]
+pub struct TileChanges {
+    /// Outputs that are now drawn by the output standing for their panel. They must
+    /// not be exposed anymore.
+    pub hidden: Vec<Output>,
+    /// Outputs that stand on their own again and have to be exposed.
+    pub exposed: Vec<Output>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -923,17 +959,13 @@ impl LockedDevice<'_> {
             for (crtc, compositor) in self.drm.compositors().iter() {
                 let (elements, dpms) = match output_map.get(crtc) {
                     Some((output, dpms)) => (
-                        output_elements(
-                            Some(&self.inner.render_node),
+                        super::crtc_elements(
+                            &self.inner.render_node,
                             renderer,
                             shell,
                             now,
                             output,
-                            CursorMode::All,
-                            None,
-                            None,
-                        )
-                        .with_context(|| "Failed to render outputs")?,
+                        )?,
                         *dpms,
                     ),
                     None => (Vec::new(), true),
@@ -1019,6 +1051,124 @@ impl InnerDevice {
         Some(&self.render_node) == primary
             || !self.surfaces.is_empty()
             || !self.active_clients.is_empty()
+    }
+
+    /// Brings the tile groups of this device up to date.
+    ///
+    /// Connectors the kernel describes as tiles of one panel are combined into a
+    /// single output: the output of the tile at `(0, 0)` is advertised with the
+    /// combined modes of the panel, the other tiles are only driven. Connectors of
+    /// an incomplete or inconsistent group stay separate outputs.
+    pub fn rebuild_tile_groups(&mut self, drm: &mut DrmDevice) -> Result<TileChanges> {
+        let mut changes = TileChanges::default();
+        let connectors = self
+            .outputs
+            .keys()
+            .copied()
+            .filter(|conn| {
+                !self
+                    .leased_connectors
+                    .iter()
+                    .any(|(leased, _)| leased == conn)
+            })
+            .collect::<Vec<_>>();
+
+        // The role every connector is meant to have.
+        let mut states = match tile::combine_outputs() {
+            tile::TileSource::None => HashMap::new(),
+            tile::TileSource::Kernel => {
+                let mut infos = Vec::new();
+                for conn in &connectors {
+                    let output = &self.outputs[conn];
+                    match tile::kernel_tile_info(drm, *conn) {
+                        Ok(Some(info)) => infos.push((*conn, output.clone(), info)),
+                        Ok(None) => (),
+                        Err(err) => debug!(
+                            ?err,
+                            name = output.name(),
+                            "Failed to read the TILE property"
+                        ),
+                    }
+                }
+                grouped_tiles(drm, infos)?
+            }
+            tile::TileSource::Connectors(names) => {
+                let mut infos = Vec::new();
+                for (index, name) in names.iter().enumerate() {
+                    let Some(conn) = connectors
+                        .iter()
+                        .find(|conn| self.outputs[conn].name() == *name)
+                    else {
+                        warn!("COSMIC_COMBINE_OUTPUTS: There is no connector {name}");
+                        continue;
+                    };
+                    let connector = drm.get_connector(*conn, false)?;
+                    let Some(mode) = connector.modes().first() else {
+                        continue;
+                    };
+                    let (w, h) = mode.size();
+                    infos.push((
+                        *conn,
+                        self.outputs[conn].clone(),
+                        TileInfo {
+                            group_id: 1,
+                            max_h_tiles: names.len() as u32,
+                            max_v_tiles: 1,
+                            loc_h_tile: index as u32,
+                            loc_v_tile: 0,
+                            size: (w as i32, h as i32).into(),
+                        },
+                    ));
+                }
+                grouped_tiles(drm, infos)?
+            }
+        };
+
+        for conn in connectors {
+            let output = self.outputs[&conn].clone();
+            let previous = tile::tile_state(&output);
+            let state = states.remove(&conn).unwrap_or(TileState::None);
+            if state == previous {
+                if let TileState::Group(group) = &state {
+                    populate_combined_modes(drm, &output, conn, group)?;
+                }
+                continue;
+            }
+            if let TileState::Group(group) = &previous {
+                log_tile_group("Dissolving tile group", group);
+            }
+            tile::set_tile_state(&output, state.clone());
+
+            match &state {
+                TileState::Group(group) => {
+                    populate_combined_modes(drm, &output, conn, group)?;
+                    log_tile_group("Combining tiles into one output", group);
+                    if matches!(previous, TileState::Member { .. }) {
+                        changes.exposed.push(output);
+                    }
+                }
+                TileState::Member { .. } => {
+                    if !matches!(previous, TileState::Member { .. }) {
+                        changes.hidden.push(output);
+                    }
+                }
+                TileState::None | TileState::Incomplete => {
+                    // The output stands on its own again.
+                    let position = output.config().position;
+                    populate_modes(drm, &output, conn, true, position)
+                        .with_context(|| "Failed to enumerate connector modes")?;
+                    if matches!(previous, TileState::Member { .. }) {
+                        changes.exposed.push(output);
+                    }
+                }
+            }
+        }
+
+        for surface in self.surfaces.values_mut() {
+            surface.update_tile();
+        }
+
+        Ok(changes)
     }
 
     pub fn connector_added(
@@ -1269,6 +1419,11 @@ fn populate_modes(
 ) -> Result<()> {
     let conn_info = drm.get_connector(conn, false)?;
     let max_bpc = drm_helpers::get_max_bpc(drm, conn)?.map(|(_val, range)| range.end.min(16));
+    // The old group may already have lost a connector. Rebuild its modes
+    // after enumeration, when we know which connectors are still present.
+    if output.tile_group().is_some() {
+        return Ok(());
+    }
     let Some(mode) = conn_info
         .modes()
         .iter()
@@ -1336,6 +1491,122 @@ fn populate_modes(
         };
     }
 
+    Ok(())
+}
+
+fn log_tile_group(message: &str, group: &tile::TileGroup) {
+    let connectors = group
+        .tiles
+        .iter()
+        .map(|tile| {
+            tile.output
+                .upgrade()
+                .map(|output| output.name())
+                .unwrap_or_else(|| format!("{:?}", tile.connector))
+        })
+        .collect::<Vec<_>>();
+    let size = group.size();
+    info!(?connectors, "{message} ({}x{})", size.w, size.h);
+}
+
+/// Groups connectors by the tile group they report and validates every group.
+///
+/// Complete groups with a shared mode are combined. Incomplete groups stay
+/// separate and are marked so the saved panel mode can be restored later.
+fn grouped_tiles(
+    drm: &impl ControlDevice,
+    infos: Vec<(connector::Handle, Output, TileInfo)>,
+) -> Result<HashMap<connector::Handle, TileState>> {
+    let mut states = HashMap::new();
+    let mut rest = infos;
+    while !rest.is_empty() {
+        let group_id = rest[0].2.group_id;
+        let (members, others): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|(_, _, info)| info.group_id == group_id);
+        rest = others;
+
+        // The streams of a single cable can arrive in separate hotplug events.
+        let info = members[0].2;
+        if info
+            .max_h_tiles
+            .checked_mul(info.max_v_tiles)
+            .is_some_and(|count| members.len() < count as usize)
+        {
+            for (conn, _, _) in members {
+                states.insert(conn, TileState::Incomplete);
+            }
+            continue;
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let names = members
+            .iter()
+            .map(|(_, output, _)| output.name())
+            .collect::<Vec<_>>();
+        let group = tile::TileGroup::new(members).filter(
+            |group| matches!(tile::combined_modes(drm, group), Ok(modes) if !modes.is_empty()),
+        );
+        let Some(group) = group else {
+            warn!(
+                ?names,
+                "Tiles cannot be combined, keeping them as separate outputs"
+            );
+            continue;
+        };
+
+        let primary = group.tiles[0].output.clone();
+        for tile in group.tiles.iter() {
+            states.insert(
+                tile.connector,
+                TileState::Member {
+                    primary: primary.clone(),
+                    h_loc: tile.h_loc,
+                    v_loc: tile.v_loc,
+                },
+            );
+        }
+        states.insert(group.tiles[0].connector, TileState::Group(group));
+    }
+    Ok(states)
+}
+
+/// Advertises the combined modes of a tile group on the output standing for it.
+///
+/// The output is reset to the defaults of the combined mode, unless its
+/// configuration already is for the combined output.
+fn populate_combined_modes(
+    drm: &mut DrmDevice,
+    output: &Output,
+    conn: connector::Handle,
+    group: &tile::TileGroup,
+) -> Result<()> {
+    let modes = tile::combined_modes(drm, group)?;
+    if modes.is_empty() {
+        anyhow::bail!("No mode is shared by all tiles of {}", output.name());
+    }
+    tile::set_combined_modes(output, &modes);
+
+    let size = group.size();
+    let mut config = output.config_mut();
+    if config.mode.0 != (size.w, size.h) {
+        let preferred = modes[0];
+        let conn_info = drm.get_connector(conn, false)?;
+        let scale = conn_info
+            .size()
+            .map(|size_mm| {
+                calculate_scale(
+                    conn_info.interface(),
+                    size_mm,
+                    (size.w as u16, size.h as u16),
+                )
+            })
+            .unwrap_or(1.0);
+        output.change_current_state(Some(preferred), None, Some(Scale::Fractional(scale)), None);
+        config.mode = ((size.w, size.h), Some(preferred.refresh as u32));
+        config.scale = scale;
+    }
     Ok(())
 }
 
@@ -1412,6 +1683,34 @@ pub fn scale_from_dpi(dpi: f64, step_size: u32, shorter_px: u16) -> f64 {
 #[cfg(test)]
 mod test {
     use super::{calculate_scale, connector::Interface};
+
+    #[test]
+    fn incomplete_panel_accepts_either_stream_first() {
+        use super::{TileInfo, TileState, connector, grouped_tiles, tile};
+        use smithay::reexports::drm;
+        use std::{
+            num::NonZeroU32,
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        struct NoDevice;
+        impl AsFd for NoDevice {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                panic!("An incomplete group must not query combined modes")
+            }
+        }
+        impl drm::Device for NoDevice {}
+        impl drm::control::Device for NoDevice {}
+
+        let conn = connector::Handle::from(NonZeroU32::new(1).unwrap());
+        for column in [0, 1] {
+            let blob = format!("7:1:2:1:{column}:0:2560:2160");
+            let info = TileInfo::parse(blob.as_bytes()).unwrap();
+            let states =
+                grouped_tiles(&NoDevice, vec![(conn, tile::test::output("DP-1"), info)]).unwrap();
+            assert_eq!(states[&conn], TileState::Incomplete);
+        }
+    }
 
     #[test]
     fn test_scale() {

@@ -13,13 +13,16 @@ use crate::{
     utils::prelude::*,
     wayland::handlers::{
         compositor::recursive_frame_time_estimation,
-        image_copy_capture::{FrameHolder, PendingImageCopyData, SessionData, submit_buffer},
+        image_copy_capture::{
+            FrameHolder, PendingImageCopyData, SessionData, render_element_buffers, render_session,
+            submit_buffer,
+        },
     },
 };
 
 use anyhow::{Context, Result};
 use calloop::channel::Channel;
-use cosmic_comp_config::output::comp::AdaptiveSync;
+use cosmic_comp_config::output::comp::{AdaptiveSync, OutputConfig};
 use smithay::{
     backend::{
         allocator::{
@@ -41,13 +44,13 @@ use smithay::{
         renderer::{
             Bind, Blit, BufferType, Frame, ImportDma, Offscreen, Renderer, RendererSuper, Texture,
             TextureFilter, buffer_dimensions, buffer_type,
-            damage::Error as RenderError,
+            damage::{Error as RenderError, OutputDamageTracker},
             element::{
                 Element, Kind, RenderElementStates,
                 texture::TextureRenderElement,
                 utils::{
-                    ConstrainAlign, ConstrainScaleBehavior, Relocate, RelocateRenderElement,
-                    constrain_render_elements,
+                    ConstrainAlign, ConstrainScaleBehavior, CropRenderElement, Relocate,
+                    RelocateRenderElement, RescaleRenderElement, constrain_render_elements,
                 },
             },
             gles::{
@@ -60,7 +63,7 @@ use smithay::{
         },
     },
     desktop::utils::OutputPresentationFeedback,
-    output::{Output, OutputNoMode},
+    output::{Output, OutputModeSource, OutputNoMode},
     reexports::{
         calloop::{
             EventLoop, LoopHandle, RegistrationToken,
@@ -103,7 +106,11 @@ use std::{
 mod timings;
 pub use self::timings::Timings;
 
-use super::{drm_helpers, render::gles::GbmGlowBackend};
+use super::{
+    drm_helpers,
+    render::gles::GbmGlowBackend,
+    tile::{self, TileRenderInfo},
+};
 
 #[cfg(feature = "debug")]
 use smithay_egui::EguiState;
@@ -125,6 +132,8 @@ pub struct Surface {
     thread_token: RegistrationToken,
     thread: Option<JoinHandle<()>>,
 
+    /// What the surface draws if its output is part of a tile group.
+    tile: Option<TileRenderInfo>,
     dpms: bool,
 }
 
@@ -146,6 +155,10 @@ pub struct SurfaceThreadState {
 
     output: Output,
     mirroring: Option<Output>,
+    tile: Option<TileRenderInfo>,
+    // Visibility on the whole panel, independent of which CRTC has damage.
+    panel_damage: Option<OutputDamageTracker>,
+    estimated_feedback: Option<OutputPresentationFeedback>,
     screen_filter: ScreenFilter,
     postprocess_textures: HashMap<DrmNode, PostprocessState>,
 
@@ -231,6 +244,7 @@ pub enum ThreadCommand {
         sync: SyncSender<()>,
     },
     UpdateMirroring(Option<Output>),
+    UpdateTile(Option<TileRenderInfo>),
     UpdateScreenFilter(ScreenFilter),
     VBlank(Option<DrmEventMetadata>),
     ScheduleRender,
@@ -274,6 +288,8 @@ impl Surface {
 
         let active_clone = active.clone();
         let output_clone = output.clone();
+        let tile = TileRenderInfo::for_output(output);
+        let thread_tile = tile.clone();
 
         let thread = std::thread::Builder::new()
             .name(format!("surface-{}", output.name()))
@@ -284,6 +300,7 @@ impl Surface {
                     target_node,
                     shell,
                     active_clone,
+                    thread_tile,
                     screen_filter,
                     tx2,
                     rx,
@@ -298,13 +315,13 @@ impl Surface {
         let thread_token = evlh
             .insert_source(rx2, move |command, _, state| match command {
                 Event::Msg(SurfaceCommand::SendFrames(sequence)) => {
-                    if output_clone.mirroring().is_some() {
+                    if output_clone.mirroring().is_some() || output_clone.is_tile_member() {
                         return;
                     }
                     state.common.send_frames(&output_clone, Some(sequence));
                 }
                 Event::Msg(SurfaceCommand::RenderStates(states)) => {
-                    if output_clone.mirroring().is_some() {
+                    if output_clone.mirroring().is_some() || output_clone.is_tile_member() {
                         return;
                     }
                     state.common.update_primary_output(&output_clone, &states);
@@ -364,8 +381,54 @@ impl Surface {
             thread_command: tx,
             thread_token,
             thread: Some(thread),
+            tile,
             dpms: true,
         })
+    }
+
+    /// The configuration the CRTC of this surface is programmed with.
+    ///
+    /// A tile of a combined output is driven with the tile's part of the combined
+    /// mode.
+    pub fn output_config(&self) -> OutputConfig {
+        let config = self.output.config().clone();
+        match self.output.tile_group() {
+            Some(group) => tile::with_tile_mode(&group, &config),
+            None => config,
+        }
+    }
+
+    /// The size, scale and transform the CRTC of this surface is driven with.
+    ///
+    /// These are the output's own, except for the output standing for a combined one:
+    /// its CRTC shows only the tile at `(0, 0)` of its mode. That source does not
+    /// follow later changes of the output and has to be set again when they change.
+    pub fn output_mode_source(&self) -> OutputModeSource {
+        match self.output.tile_group() {
+            Some(group) => OutputModeSource::Static {
+                // Smithay transforms this raw mode size into the tile region.
+                size: group.tile_size,
+                scale: self.output.current_scale().fractional_scale().into(),
+                transform: self.output.current_transform(),
+            },
+            None => (&self.output).into(),
+        }
+    }
+
+    /// Brings the tile group state of the surface thread up to date.
+    pub fn update_tile(&mut self) {
+        let tile = TileRenderInfo::for_output(&self.output);
+        if tile != self.tile {
+            self.tile = tile.clone();
+            let _ = self.thread_command.send(ThreadCommand::UpdateTile(tile));
+        }
+    }
+
+    /// Whether the surface draws `output`: because it is the output's own surface, a
+    /// mirror of it, or one of the tiles of it.
+    pub fn draws_output(&self, output: &Output) -> bool {
+        let panel = self.tile.as_ref().map_or(&self.output, |tile| &tile.output);
+        self.output == *output || panel == output || panel.mirroring().as_ref() == Some(output)
     }
 
     pub fn known_nodes(&self) -> &HashSet<DrmNode> {
@@ -525,6 +588,7 @@ fn surface_thread(
     target_node: DrmNode,
     shell: Arc<parking_lot::RwLock<Shell>>,
     active: Arc<AtomicBool>,
+    tile: Option<TileRenderInfo>,
     screen_filter: ScreenFilter,
     thread_sender: Sender<SurfaceCommand>,
     thread_receiver: Channel<ThreadCommand>,
@@ -575,6 +639,9 @@ fn surface_thread(
 
         output,
         mirroring: None,
+        tile,
+        panel_damage: None,
+        estimated_feedback: None,
         screen_filter,
         postprocess_textures: HashMap::new(),
 
@@ -636,6 +703,9 @@ fn surface_thread(
             Event::Msg(ThreadCommand::UpdateMirroring(mirroring_output)) => {
                 state.update_mirroring(mirroring_output);
             }
+            Event::Msg(ThreadCommand::UpdateTile(tile)) => {
+                state.update_tile(tile);
+            }
             Event::Msg(ThreadCommand::UpdateScreenFilter(filter_config)) => {
                 state.update_screen_filter(filter_config);
             }
@@ -656,6 +726,7 @@ fn surface_thread(
                 state.vrr_mode = vrr;
             }
             Event::Msg(ThreadCommand::DpmsOff) => {
+                state.estimated_feedback = None;
                 if let Some(compositor) = state.compositor.as_mut() {
                     if let Err(err) = compositor.with_compositor(|c| c.clear()) {
                         error!("Failed to set DPMS off: {:?}", err);
@@ -707,6 +778,7 @@ fn surface_thread(
 impl SurfaceThreadState {
     fn suspend(&mut self, tx: SyncSender<()>) {
         self.active.store(false, Ordering::SeqCst);
+        self.estimated_feedback = None;
         let _ = self.compositor.take();
 
         match std::mem::replace(&mut self.state, QueueState::Idle) {
@@ -798,6 +870,7 @@ impl SurfaceThreadState {
 
     #[profiling::function]
     fn on_vblank(&mut self, metadata: Option<DrmEventMetadata>) {
+        let drives_content_output = self.drives_content_output();
         let Some(compositor) = self.compositor.as_mut() else {
             return;
         };
@@ -835,10 +908,15 @@ impl SurfaceThreadState {
         // finish tracy frame
         let _ = self.vblank_frame.take();
 
-        // mark last frame completed
-        if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) =
-            compositor.frame_submitted()
-            && self.mirroring.is_none()
+        // Each CRTC needs its own timing samples even when only the primary
+        // sends feedback to clients.
+        let submitted = compositor.frame_submitted();
+        if let Ok(Some(_)) = &submitted {
+            self.timings
+                .presented(presentation_time.map(Into::into).unwrap_or(now));
+        }
+        if let Ok(Some(Some((mut feedback, frames, estimated_presentation_time)))) = submitted
+            && drives_content_output
         {
             let name = self.output.name();
             let message = if let Some(presentation_time) = presentation_time {
@@ -914,8 +992,6 @@ impl SurfaceThreadState {
 
             feedback.presented(clock, refresh, sequence as u64, flags);
 
-            self.timings.presented(clock);
-
             while let Ok(pending_image_copy_data) = frames.recv() {
                 pending_image_copy_data.send_success_when_ready(
                     self.output.current_transform(),
@@ -946,6 +1022,16 @@ impl SurfaceThreadState {
 
     #[profiling::function]
     fn on_estimated_vblank(&mut self, force: bool) {
+        // Only a non-primary tile changed. There was no page flip on this
+        // CRTC, so report an estimate without claiming a hardware timestamp.
+        if let Some(mut feedback) = self.estimated_feedback.take() {
+            feedback.presented(
+                self.clock.now(),
+                Refresh::Unknown,
+                0,
+                wp_presentation_feedback::Kind::empty(),
+            );
+        }
         match mem::replace(&mut self.state, QueueState::Idle) {
             QueueState::Idle => unreachable!(),
             QueueState::Queued(_) => unreachable!(),
@@ -991,7 +1077,10 @@ impl SurfaceThreadState {
             };
         }
 
-        let estimated_presentation = self.timings.next_presentation_time(&self.clock);
+        // Timings returns a delay, whereas the estimated vblank timer and
+        // presentation feedback use an absolute monotonic timestamp.
+        let estimated_presentation =
+            Duration::from(self.clock.now()) + self.timings.next_presentation_time(&self.clock);
         let render_start = self.timings.next_render_time(&self.clock);
 
         let timer = if render_start.is_zero() {
@@ -1047,12 +1136,17 @@ impl SurfaceThreadState {
 
     #[profiling::function]
     fn redraw(&mut self, estimated_presentation: Duration) -> Result<()> {
+        // The output whose picture this surface draws, and whether the surface acts
+        // on that output's behalf.
+        let content = self.content_output();
+        let drives_content_output = self.drives_content_output();
+
         let Some(compositor) = self.compositor.as_mut() else {
             return Ok(());
         };
 
         let render_node = render_node_for_output(
-            self.mirroring.as_ref().unwrap_or(&self.output),
+            &content,
             self.primary_node
                 .read()
                 .unwrap()
@@ -1082,8 +1176,7 @@ impl SurfaceThreadState {
         let (has_active_fullscreen, fullscreen_drives_refresh_rate, animations_going) = {
             let shell = self.shell.read();
             let animations_going = shell.animations_going();
-            let output = self.mirroring.as_ref().unwrap_or(&self.output);
-            if let Some((_, workspace)) = shell.workspaces.active(output) {
+            if let Some((_, workspace)) = shell.workspaces.active(&content) {
                 let seat = shell.seats.last_active();
                 if let Some(fullscreen_surface) = workspace.get_fullscreen(seat) {
                     const _30_FPS: Duration = Duration::from_nanos(1_000_000_000 / 30);
@@ -1122,7 +1215,7 @@ impl SurfaceThreadState {
             &mut renderer,
             &self.shell,
             self.clock.now(),
-            self.mirroring.as_ref().unwrap_or(&self.output),
+            &content,
             CursorMode::All,
             #[cfg(not(feature = "debug"))]
             None,
@@ -1144,26 +1237,40 @@ impl SurfaceThreadState {
         // we can't use the elements after `compositor.render_frame`,
         // so let's collect everything we need for screencopy now
         let mut has_cursor_mode_none = false;
-        let frames = if self.mirroring.is_none() {
+        // A single tile's frame result cannot be blitted to a panel-sized
+        // capture. Draw pending captures from the unmodified scene instead.
+        let captures = if drives_content_output && self.tile.is_some() {
+            capture_panel(&mut renderer, &content, &elements)
+        } else {
+            Vec::new()
+        };
+        let frames = if drives_content_output && self.tile.is_none() {
             take_screencopy_frames(&self.output, &elements, &mut has_cursor_mode_none)
         } else {
             Default::default()
         };
 
-        // actual rendering
-        let source_output = self
-            .mirroring
-            .as_ref()
-            .or((!self.screen_filter.is_noop()).then_some(&self.output))
-            .filter(|output| {
-                PostprocessOutputConfig::for_output_untransformed(output)
-                    != PostprocessOutputConfig::for_output(&self.output)
-                    || !self.screen_filter.is_noop()
-            });
-
+        let postprocess = needs_postprocess(
+            &self.output,
+            &content,
+            self.tile.as_ref(),
+            &self.screen_filter,
+        );
         let mut pre_postprocess_data = PrePostprocessData::default();
+        let mut panel_changed = false;
+        if drives_content_output && self.tile.is_some() && !postprocess {
+            let tracker = self
+                .panel_damage
+                .get_or_insert_with(|| OutputDamageTracker::from_output(&content));
+            let (damage, states) = tracker.damage_output(1, &elements)?;
+            panel_changed = damage.is_some();
+            pre_postprocess_data.states = Some(states);
+        } else {
+            self.panel_damage = None;
+        }
 
-        let res = if let Some(source_output) = source_output {
+        if postprocess {
+            let source_output = &content;
             let offscreen_output_config =
                 PostprocessOutputConfig::for_output_untransformed(source_output);
             let postprocess_state = match self.postprocess_textures.entry(self.target_node) {
@@ -1188,7 +1295,7 @@ impl SurfaceThreadState {
                 }
             };
 
-            if has_cursor_mode_none && self.mirroring.is_none() {
+            if has_cursor_mode_none && drives_content_output {
                 // TODO: use `extract_if` once stablized
                 let cursor_element_count = elements
                     .iter()
@@ -1232,7 +1339,7 @@ impl SurfaceThreadState {
                         .unwrap()
                         .render()
                         .draw::<_, <GlMultiRenderer as RendererSuper>::Error>(|tex| {
-                            if self.mirroring.is_none() {
+                            if drives_content_output {
                                 pre_postprocess_data.cursor_geometry = Some(geometry);
                                 pre_postprocess_data.cursor_texture = Some(tex.clone());
                             }
@@ -1254,7 +1361,7 @@ impl SurfaceThreadState {
                                 Err(RenderError::OutputNoMode(_)) => unreachable!(),
                             };
 
-                            if self.mirroring.is_none() {
+                            if drives_content_output {
                                 pre_postprocess_data.states = Some(res.states);
                             }
 
@@ -1284,7 +1391,7 @@ impl SurfaceThreadState {
                 .texture
                 .render()
                 .draw::<_, <GlMultiRenderer as RendererSuper>::Error>(|tex| {
-                    if self.mirroring.is_none() {
+                    if drives_content_output {
                         pre_postprocess_data.texture = Some(tex.clone());
                     }
 
@@ -1301,7 +1408,8 @@ impl SurfaceThreadState {
                         Err(RenderError::OutputNoMode(_)) => unreachable!(),
                     };
 
-                    if self.mirroring.is_none() {
+                    if drives_content_output {
+                        panel_changed = self.tile.is_some() && res.damage.is_some();
                         if let Some(states) = pre_postprocess_data.states.as_mut() {
                             states.states.extend(res.states.states);
                         } else {
@@ -1338,43 +1446,55 @@ impl SurfaceThreadState {
                 &pre_postprocess_data,
                 postprocess_state,
                 &self.screen_filter,
+                self.tile.as_ref(),
             );
+        }
 
-            if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
-                warn!("Unable to set adaptive VRR state: {}", err);
-            }
-            compositor.render_frame(
-                &mut renderer,
-                &elements,
-                [0.0, 0.0, 0.0, 0.0],
-                self.frame_flags
-                    .union(additional_frame_flags)
-                    .difference(remove_frame_flags),
-            )
+        if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
+            warn!("Unable to set adaptive VRR state: {}", err);
+        }
+        let flags = self
+            .frame_flags
+            .union(additional_frame_flags)
+            .difference(remove_frame_flags);
+        let res = if let Some(tile) = self.tile.as_ref().filter(|_| !postprocess) {
+            let region = tile.region(content.current_transform());
+            let local = elements
+                .iter()
+                .map(|elem| tile::relocate(elem, region.loc))
+                .collect::<Vec<_>>();
+            compositor
+                .render_frame(&mut renderer, &local, CLEAR_COLOR, flags)
+                .map(|mut frame| (frame_info(&mut frame), None))
         } else {
-            if let Err(err) = compositor.with_compositor(|c| c.use_vrr(vrr)) {
-                warn!("Unable to set adaptive VRR state: {}", err);
-            }
-            compositor.render_frame(
-                &mut renderer,
-                &elements,
-                CLEAR_COLOR, // TODO use a theme neutral color
-                self.frame_flags
-                    .union(additional_frame_flags)
-                    .difference(remove_frame_flags),
-            )
+            let clear = if postprocess {
+                [0.0; 4].into()
+            } else {
+                CLEAR_COLOR
+            };
+            compositor
+                .render_frame(&mut renderer, &elements, clear, flags)
+                .map(|mut frame| (frame_info(&mut frame), Some(frame)))
         };
         self.timings.draw_done(&self.clock);
 
         match res {
-            Ok(frame_result) => {
+            Ok((
+                FrameInfo {
+                    empty,
+                    sync,
+                    states,
+                },
+                frame_result,
+            )) => {
                 let (tx, rx) = std::sync::mpsc::channel();
+                let states = pre_postprocess_data.states.take().unwrap_or(states);
 
-                let feedback = if !frame_result.is_empty && self.mirroring.is_none() {
+                let feedback = if !empty && drives_content_output {
                     Some((
                         self.shell
                             .read()
-                            .take_presentation_feedback(&self.output, &frame_result.states),
+                            .take_presentation_feedback(&self.output, &states),
                         rx,
                         estimated_presentation,
                     ))
@@ -1382,10 +1502,8 @@ impl SurfaceThreadState {
                     None
                 };
 
-                if frame_result.needs_sync()
-                    && let PrimaryPlaneElement::Swapchain(elem) = &frame_result.primary_element
-                {
-                    elem.sync.wait()?;
+                if let Some(sync) = sync {
+                    sync.wait()?;
                 }
 
                 match compositor.queue_frame(feedback) {
@@ -1394,6 +1512,7 @@ impl SurfaceThreadState {
 
                         // Update `state` after `queue_frame`, before any early return from errors
                         if x.is_ok() {
+                            self.estimated_feedback = None;
                             let new_state = QueueState::WaitingForVBlank {
                                 redraw_needed: false,
                             };
@@ -1411,30 +1530,48 @@ impl SurfaceThreadState {
                             };
                         }
 
+                        if empty && panel_changed {
+                            self.estimated_feedback = Some(
+                                self.shell
+                                    .read()
+                                    .take_presentation_feedback(&self.output, &states),
+                            );
+                        }
                         let now = self.clock.now();
-                        for (session, frame, res) in frames {
-                            if let Err(err) = send_screencopy_result(
-                                &mut renderer,
-                                &self.output,
-                                &mut pre_postprocess_data,
-                                &tx,
-                                &frame_result,
-                                &elements,
-                                (&session, frame, res),
-                                now.into(),
-                            ) {
-                                tracing::warn!(?err, "Failed to screencopy");
+                        for capture in captures {
+                            if empty {
+                                capture.send_success_when_ready(
+                                    self.output.current_transform(),
+                                    &self.loop_handle,
+                                    now,
+                                );
+                            } else {
+                                let _ = tx.send(capture);
+                            }
+                        }
+                        if let Some(frame_result) = frame_result.as_ref() {
+                            for (session, frame, res) in frames {
+                                if let Err(err) = send_screencopy_result(
+                                    &mut renderer,
+                                    &self.output,
+                                    &mut pre_postprocess_data,
+                                    &tx,
+                                    frame_result,
+                                    &elements,
+                                    (&session, frame, res),
+                                    now.into(),
+                                ) {
+                                    tracing::warn!(?err, "Failed to screencopy");
+                                }
                             }
                         }
 
-                        if self.mirroring.is_none() {
-                            // If postprocessing, use states from first render
-                            let states = pre_postprocess_data.states.unwrap_or(frame_result.states);
+                        if drives_content_output {
                             self.send_dmabuf_feedback(states);
                         }
 
                         if x.is_ok() {
-                            if self.mirroring.is_none() {
+                            if drives_content_output {
                                 self.frame_callback_seq = self.frame_callback_seq.wrapping_add(1);
                                 self.send_frame_callbacks();
                             }
@@ -1509,7 +1646,15 @@ impl SurfaceThreadState {
     }
 
     fn update_mirroring(&mut self, mirroring_output: Option<Output>) {
+        self.estimated_feedback = None;
         self.mirroring = mirroring_output;
+        self.postprocess_textures.clear();
+    }
+
+    fn update_tile(&mut self, tile: Option<TileRenderInfo>) {
+        self.tile = tile;
+        self.panel_damage = None;
+        self.estimated_feedback = None;
         self.postprocess_textures.clear();
     }
 
@@ -1518,8 +1663,33 @@ impl SurfaceThreadState {
         self.postprocess_textures.clear();
     }
 
+    /// The output whose picture this surface draws.
+    ///
+    /// That is the mirrored output, the combined output a tile belongs to, or the
+    /// surface's own output.
+    fn content_output(&self) -> Output {
+        if let Some(output) = &self.mirroring {
+            return output.clone();
+        }
+        match &self.tile {
+            Some(tile) => tile
+                .output
+                .mirroring()
+                .unwrap_or_else(|| tile.output.clone()),
+            None => self.output.clone(),
+        }
+    }
+
+    /// Whether the surface acts on behalf of the output whose picture it draws.
+    ///
+    /// A mirror does not, the mirrored output does that itself. Of a combined
+    /// output only the surface of its `(0, 0)` tile does.
+    fn drives_content_output(&self) -> bool {
+        self.mirroring.is_none() && self.tile.as_ref().is_none_or(|tile| tile.primary)
+    }
+
     fn send_frame_callbacks(&mut self) {
-        if self.mirroring.is_none() {
+        if self.drives_content_output() {
             let _ = self
                 .thread_sender
                 .send(SurfaceCommand::SendFrames(self.frame_callback_seq));
@@ -1531,6 +1701,85 @@ impl SurfaceThreadState {
             .thread_sender
             .send(SurfaceCommand::RenderStates(states));
     }
+}
+
+fn needs_postprocess(
+    output: &Output,
+    content: &Output,
+    tile: Option<&TileRenderInfo>,
+    filter: &ScreenFilter,
+) -> bool {
+    if !filter.is_noop() {
+        return true;
+    }
+    if let Some(tile) = tile {
+        return tile.output != *content;
+    }
+    output != content
+        && PostprocessOutputConfig::for_output_untransformed(content)
+            != PostprocessOutputConfig::for_output(output)
+}
+
+// The two render paths borrow different element types. Retain the original
+// frame only when screencopy can use its scanout buffers.
+struct FrameInfo {
+    empty: bool,
+    sync: Option<SyncPoint>,
+    states: RenderElementStates,
+}
+
+fn frame_info<E>(frame: &mut RenderFrameResult<GbmBuffer, GbmFramebuffer, E>) -> FrameInfo {
+    let sync = match &frame.primary_element {
+        PrimaryPlaneElement::Swapchain(elem) if frame.needs_sync() => Some(elem.sync.clone()),
+        _ => None,
+    };
+    FrameInfo {
+        empty: frame.is_empty,
+        sync,
+        states: mem::take(&mut frame.states),
+    }
+}
+
+fn capture_panel<'a>(
+    renderer: &mut GlMultiRenderer<'a>,
+    output: &Output,
+    elements: &[CosmicElement<GlMultiRenderer<'a>>],
+) -> Vec<PendingImageCopyData> {
+    output
+        .take_pending_frames()
+        .into_iter()
+        .filter_map(|(session, frame)| {
+            let scene = elements
+                .iter()
+                .filter(|elem| session.draw_cursor() || elem.kind() != Kind::Cursor)
+                .collect::<Vec<_>>();
+            let result = render_session(
+                renderer,
+                session.user_data().get::<SessionData>().unwrap(),
+                frame,
+                output.current_transform(),
+                |buffer, renderer, offscreen, dt, age, damage| {
+                    // A client may supply a new buffer or damage outside this
+                    // frame's changes. Repaint it fully in that case.
+                    let age = if damage.is_empty() { age } else { 0 };
+                    let result = if let Some(fb) = offscreen {
+                        dt.render_output(renderer, fb, age, &scene, CLEAR_COLOR)?
+                    } else {
+                        let mut dmabuf = get_dmabuf(buffer)
+                            .map_err(|_| RenderError::OutputNoMode(OutputNoMode))?
+                            .clone();
+                        let mut fb = renderer.bind(&mut dmabuf).map_err(RenderError::Rendering)?;
+                        dt.render_output(renderer, &mut fb, age, &scene, CLEAR_COLOR)?
+                    };
+                    Ok((result, render_element_buffers(renderer, &scene)))
+                },
+            );
+            result.unwrap_or_else(|err| {
+                warn!(?err, "Failed to capture tiled output");
+                None
+            })
+        })
+        .collect()
 }
 
 fn source_node_for_surface(w: &WlSurface) -> Option<DrmNode> {
@@ -1912,12 +2161,18 @@ fn send_screencopy_result<'a>(
     Ok(())
 }
 
+/// Wraps the offscreen picture for `output` into elements.
+///
+/// For a tile of a combined output, `tile` says which part of the combined output the
+/// elements fill: the picture is cut down to that rectangle and moved to the origin
+/// of the output. Otherwise the picture is fitted into the output.
 fn postprocess_elements<'a>(
     renderer: &mut GlMultiRenderer<'a>,
     output: &Output,
     pre_postprocess_data: &PrePostprocessData,
     postprocess_state: &PostprocessState,
     screen_filter: &ScreenFilter,
+    tile: Option<&TileRenderInfo>,
 ) -> Vec<CosmicElement<GlMultiRenderer<'a>>> {
     let postprocess_texture_shader = Borrow::<GlesRenderer>::borrow(renderer.as_ref())
         .egl_context()
@@ -1995,6 +2250,39 @@ fn postprocess_elements<'a>(
         ],
     ));
 
+    let scale = postprocess_state.output_config.fractional_scale;
+    if let Some(tile) = tile {
+        let output_scale = output.current_scale().fractional_scale();
+        let transform = tile.output.current_transform();
+        let region = tile.region(transform);
+        let into = transform.transform_size(tile.panel).to_f64();
+        let picture = postprocess_state.output_config.size.to_f64();
+        let fit = f64::min(into.w / picture.w, into.h / picture.h);
+        let fitted = picture.upscale(fit);
+        let centering = ((into - fitted) / 2.).to_i32_round();
+        let offset = Point::from((centering.w, centering.h)) - region.loc;
+
+        return elements
+            .into_iter()
+            .flatten()
+            .filter_map(|element| {
+                // Texture geometry is evaluated at the destination scale, which
+                // can differ from the source scale when mirroring.
+                let factor = fitted / element.geometry(output_scale.into()).size.to_f64();
+                let element =
+                    RescaleRenderElement::from_element(element, Point::from((0, 0)), factor);
+                let element =
+                    RelocateRenderElement::from_element(element, offset, Relocate::Relative);
+                CropRenderElement::from_element(
+                    element,
+                    output_scale,
+                    Rectangle::from_size(region.size),
+                )
+            })
+            .map(CosmicElement::<GlMultiRenderer>::Postprocess)
+            .collect::<Vec<_>>();
+    }
+
     constrain_render_elements(
         elements.into_iter().flatten(),
         (0, 0),
@@ -2008,8 +2296,65 @@ fn postprocess_elements<'a>(
         Rectangle::new(Point::from((0, 0)), postprocess_state.output_config.size),
         ConstrainScaleBehavior::Fit,
         ConstrainAlign::CENTER,
-        postprocess_state.output_config.fractional_scale,
+        scale,
     )
     .map(CosmicElement::<GlMultiRenderer>::Postprocess)
     .collect::<Vec<_>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+
+    fn output(name: &str, size: (i32, i32)) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: size.into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    #[test]
+    fn postprocess_only_when_needed() {
+        let panel = output("DP-1", (5120, 2160));
+        let member = output("DP-2", (2560, 2160));
+        let mirror = output("DP-3", (5120, 2160));
+        let filter = ScreenFilter::default();
+        let inverted = ScreenFilter {
+            inverted: true,
+            ..Default::default()
+        };
+        for (connector, x) in [(&panel, 0), (&member, 2560)] {
+            let tile = TileRenderInfo {
+                output: panel.clone(),
+                panel: (5120, 2160).into(),
+                rect: Rectangle::new((x, 0).into(), (2560, 2160).into()),
+                primary: x == 0,
+            };
+            assert!(!needs_postprocess(connector, &panel, Some(&tile), &filter));
+            assert!(needs_postprocess(connector, &panel, Some(&tile), &inverted));
+            assert!(needs_postprocess(connector, &mirror, Some(&tile), &filter));
+        }
+        // An ordinary mirror of the same size still takes the direct path.
+        assert!(!needs_postprocess(&mirror, &panel, None, &filter));
+        assert!(needs_postprocess(&member, &panel, None, &filter));
+        assert!(needs_postprocess(&panel, &panel, None, &inverted));
+        assert!(!needs_postprocess(&panel, &panel, None, &filter));
+    }
 }
