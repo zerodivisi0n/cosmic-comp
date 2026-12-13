@@ -115,7 +115,9 @@ pub struct Workspace {
     pub handle: WorkspaceHandle,
     pub focus_stack: FocusStacks,
     pub image_copy: ImageCopySessions,
-    output_stack: VecDeque<OutputMatch>,
+    // Alongside each fallback output, remember whether we were active
+    // when it disappeared. Explicit moves clear both parts of the history.
+    output_stack: VecDeque<(OutputMatch, bool)>,
     pub(super) backdrop_id: Id,
     pub dirty: AtomicBool,
 }
@@ -405,11 +407,7 @@ impl Workspace {
             handle,
             focus_stack: FocusStacks::default(),
             image_copy: ImageCopySessions::default(),
-            output_stack: {
-                let mut queue = VecDeque::new();
-                queue.push_back(output_match);
-                queue
-            },
+            output_stack: VecDeque::from([(output_match, false)]),
             backdrop_id: Id::new(),
             dirty: AtomicBool::new(false),
         }
@@ -441,9 +439,9 @@ impl Workspace {
             image_copy: ImageCopySessions::default(),
             output_stack: {
                 let mut queue = VecDeque::new();
-                queue.push_back(pinned.output.clone());
+                queue.push_back((pinned.output.clone(), false));
                 if output_match != pinned.output {
-                    queue.push_back(output_match);
+                    queue.push_back((output_match, false));
                 }
                 queue
             },
@@ -579,7 +577,25 @@ impl Workspace {
 
     /// Output workspace was originally created on, or explicitly moved to by the user
     fn explicit_output(&self) -> &OutputMatch {
-        self.output_stack.front().unwrap()
+        &self.output_stack.front().unwrap().0
+    }
+
+    pub(super) fn remember_active(&mut self, active: bool) {
+        self.output_stack.back_mut().unwrap().1 = active;
+    }
+
+    pub(super) fn was_active_on(&self, output: &Output) -> bool {
+        self.output_stack
+            .iter()
+            .rev()
+            .find(|(entry, _)| output_matches(entry, output, true))
+            .or_else(|| {
+                self.output_stack
+                    .iter()
+                    .rev()
+                    .find(|(entry, _)| output_matches(entry, output, false))
+            })
+            .is_some_and(|(_, active)| *active)
     }
 
     // Set output the workspace is on
@@ -615,21 +631,20 @@ impl Workspace {
         if let Some(pos) = self
             .output_stack
             .iter()
-            .position(|i| output_matches(i, output, true))
+            .position(|(i, _)| output_matches(i, output, true))
         {
-            // Matched edid and connector name
             self.output_stack.truncate(pos + 1);
-        } else if let Some(pos) = self
-            .output_stack
-            .iter()
-            .position(|i| output_matches(i, output, false))
-        {
-            // Matched edid but not connector name; truncate entries that don't match edid,
-            // but keep old entry in case we see two outputs with the same edid.
-            self.output_stack.truncate(pos + 1);
-            self.output_stack.push_back(output_match_for_output(output));
         } else {
-            self.output_stack.push_back(output_match_for_output(output));
+            // Keep the old connector in case two outputs share an EDID.
+            if let Some(pos) = self
+                .output_stack
+                .iter()
+                .position(|(i, _)| output_matches(i, output, false))
+            {
+                self.output_stack.truncate(pos + 1);
+            }
+            self.output_stack
+                .push_back((output_match_for_output(output), false));
         }
         self.output = output.clone();
     }
@@ -641,7 +656,7 @@ impl Workspace {
             .is_some_and(|edid| self.output().edid() == Some(edid));
         self.output_stack
             .iter()
-            .any(|i| output_matches(i, output, disambiguate))
+            .any(|(i, _)| output_matches(i, output, disambiguate))
     }
 
     pub fn unmap_element(&mut self, mapped: &CosmicMapped) -> Option<WorkspaceRestoreData> {

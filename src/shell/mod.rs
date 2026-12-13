@@ -936,6 +936,14 @@ impl Workspaces {
             workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
             workspace_state.move_workspace_to_group(set.group, workspace.handle);
         }
+        if self.mode == WorkspaceMode::OutputBound
+            && set.workspaces.is_empty()
+            && let Some(active) = moved_workspaces
+                .iter()
+                .position(|w| w.was_active_on(output))
+        {
+            set.active = active;
+        }
         set.workspaces.extend(moved_workspaces);
         if set.workspaces.is_empty() {
             set.add_empty_workspace(workspace_state);
@@ -1011,6 +1019,7 @@ impl Workspaces {
                         workspace_state.move_workspace_to_group(workspace_group, workspace.handle);
 
                         // update mapping
+                        workspace.remember_active(i == set.active);
                         workspace.set_output(&new_output, false);
                         workspace.refresh();
                         new_set.workspaces.push(workspace);
@@ -5458,4 +5467,78 @@ pub fn check_grab_preconditions(
     }
 
     Some(start_data)
+}
+
+#[cfg(test)]
+mod hotplug_tests {
+    use super::*;
+    use smithay::{
+        output::{Mode, PhysicalProperties, Subpixel},
+        reexports::wayland_server::Display,
+    };
+
+    fn output(name: &str, width: i32) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (width, 2160).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        layer_map_for_output(&output).arrange();
+        output
+    }
+
+    #[test]
+    fn reconnect_restores_active_workspace() {
+        let display = Display::<State>::new().unwrap();
+        let dh = display.handle();
+        let mut state = WorkspaceState::new(&dh, |_| true);
+        let mut guard = state.update();
+        let activation = XdgActivationState::new::<State>(&dh);
+        let mut spaces = Workspaces {
+            sets: IndexMap::new(),
+            backup_set: None,
+            layout: WorkspaceLayout::default(),
+            mode: WorkspaceMode::OutputBound,
+            autotile: false,
+            autotile_behavior: TileBehavior::default(),
+            theme: cosmic::Theme::default(),
+            appearance: AppearanceConfig::default(),
+            persisted_workspaces: Vec::new(),
+        };
+        let internal = output("eDP-1", 3840);
+        let panel = output("DP-1", 5120);
+        spaces.add_output(&internal, std::iter::empty(), &mut guard);
+        spaces.add_output(&panel, std::iter::empty(), &mut guard);
+        // Keep workspaces alive without requiring client windows.
+        let set = &mut spaces.sets[&panel];
+        set.workspaces[0].pinned = true;
+        set.add_empty_workspace(&mut guard);
+        set.workspaces[1].pinned = true;
+        set.activate(1, WorkspaceDelta::Shortcut(Instant::now()), &mut guard)
+            .unwrap();
+        let active = set.workspaces[1].handle;
+
+        spaces.remove_output(&panel, std::iter::empty(), &mut guard, &activation);
+        assert!(
+            spaces.sets[&internal]
+                .workspaces
+                .iter()
+                .any(|w| w.handle == active)
+        );
+        let reconnected = output("DP-1", 2560);
+        spaces.add_output(&reconnected, std::iter::empty(), &mut guard);
+        let set = &spaces.sets[&reconnected];
+        assert_eq!(set.workspaces.len(), 2);
+        assert_eq!(set.workspaces[set.active].handle, active);
+    }
 }
