@@ -1017,7 +1017,7 @@ impl KmsGuard<'_> {
             //  even if another configuration could potentially enable more outputs
 
             let res_handles = device.drm.device().resource_handles()?;
-            let free_crtcs = res_handles
+            let mut free_crtcs = res_handles
                 .crtcs()
                 .iter()
                 .filter(|crtc| {
@@ -1058,7 +1058,7 @@ impl KmsGuard<'_> {
                     .flat_map(|encoder_handle| device.drm.device().get_encoder(*encoder_handle))
                 {
                     for crtc in res_handles.filter_crtcs(encoder_info.possible_crtcs()) {
-                        if free_crtcs.contains(&crtc) {
+                        if free_crtcs.remove(&crtc) {
                             new_pairings.insert(conn, crtc);
                             break 'outer;
                         }
