@@ -33,7 +33,7 @@ pub use smithay::{
     utils::{Logical, Physical, Point, SERIAL_COUNTER, Size, Transform},
 };
 use std::{
-    cell::{Ref, RefCell},
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     fs::OpenOptions,
     io::Write,
@@ -88,9 +88,14 @@ pub struct NumlockStateConfig {
     pub last_state: bool,
 }
 
-pub struct CompOutputConfig<'a>(pub Ref<'a, OutputConfig>);
+/// The configuration a CRTC is programmed with.
+///
+/// This is the configuration of the output a surface belongs to, except for a tile of
+/// a combined output: its CRTC gets the tile's part of the combined mode.
+#[derive(Debug)]
+pub struct CompOutputConfig(pub OutputConfig);
 
-impl CompOutputConfig<'_> {
+impl CompOutputConfig {
     pub fn mode_size(&self) -> Size<i32, Physical> {
         self.0.mode.0.into()
     }

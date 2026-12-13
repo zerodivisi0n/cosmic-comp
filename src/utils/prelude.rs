@@ -9,7 +9,7 @@ pub use super::geometry::*;
 pub use crate::shell::{SeatExt, Shell, Workspace};
 pub use crate::state::{Common, State};
 pub use crate::wayland::handlers::xdg_shell::popup::update_reactive_popups;
-use crate::{config::EdidProduct, shell::zoom::OutputZoomState};
+use crate::{backend::kms::tile, config::EdidProduct, shell::zoom::OutputZoomState};
 
 use std::{
     cell::{Ref, RefCell, RefMut},
@@ -30,6 +30,13 @@ pub trait OutputExt {
     fn set_adaptive_sync_support(&self, vrr: Option<Support>);
     fn mirroring(&self) -> Option<Output>;
     fn set_mirroring(&self, output: Option<Output>);
+
+    /// The group of tiles `self` stands for, if it is the `(0, 0)` tile of one.
+    fn tile_group(&self) -> Option<tile::TileGroup>;
+    /// The output clients see for the panel `self` is a tile of.
+    fn tile_primary(&self) -> Option<Output>;
+    /// Whether `self` is a tile of a combined output and never shown to clients.
+    fn is_tile_member(&self) -> bool;
 
     fn is_enabled(&self) -> bool;
     fn config(&self) -> Ref<'_, OutputConfig>;
@@ -141,6 +148,18 @@ impl OutputExt for Output {
         user_data.insert_if_missing_threadsafe(|| Mirroring(Mutex::new(None)));
         *user_data.get::<Mirroring>().unwrap().0.lock().unwrap() =
             output.map(|output| output.downgrade());
+    }
+
+    fn tile_group(&self) -> Option<tile::TileGroup> {
+        tile::tile_group(self)
+    }
+
+    fn tile_primary(&self) -> Option<Output> {
+        tile::tile_primary(self)
+    }
+
+    fn is_tile_member(&self) -> bool {
+        matches!(tile::tile_state(self), tile::TileState::Member { .. })
     }
 
     fn is_enabled(&self) -> bool {

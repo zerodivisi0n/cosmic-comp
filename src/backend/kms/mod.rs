@@ -65,6 +65,7 @@ mod device;
 mod drm_helpers;
 pub mod render;
 mod surface;
+pub(crate) mod tile;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
@@ -791,7 +792,7 @@ impl KmsState {
             .drm_devices
             .values()
             .flat_map(|d| d.inner.surfaces.values())
-            .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
+            .filter(|s| s.draws_output(output))
         {
             surface.schedule_render();
         }
@@ -895,9 +896,31 @@ impl KmsGuard<'_> {
             .drm_devices
             .values()
             .flat_map(|d| d.inner.surfaces.values())
-            .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
+            .filter(|s| s.draws_output(output))
         {
             surface.schedule_render();
+        }
+    }
+
+    /// Makes every tile that is not shown to clients follow the output standing for
+    /// its panel.
+    pub fn sync_tile_configs(&mut self) {
+        for output in self
+            .drm_devices
+            .values()
+            .flat_map(|device| device.inner.outputs.values())
+        {
+            let Some(group) = tile::tile_group(output) else {
+                continue;
+            };
+            {
+                let mut config = output.config_mut();
+                tile::without_tile_mode(output, &group, &mut config);
+            }
+            let primary = output.config().clone();
+            for member in &group.tiles[1..] {
+                tile::derive_member_config(&group, &mut member.output.config_mut(), &primary);
+            }
         }
     }
 
@@ -1109,7 +1132,7 @@ impl KmsGuard<'_> {
 
             // reconfigure existing
             for (crtc, surface) in device.inner.surfaces.iter_mut() {
-                let output_config = CompOutputConfig(surface.output.config());
+                let output_config = CompOutputConfig(surface.output_config());
 
                 let drm = &mut device.drm;
                 let conn = surface.connector;
@@ -1133,6 +1156,17 @@ impl KmsGuard<'_> {
                     .ok_or(anyhow::anyhow!("Unable to find matching mode"))?;
 
                 if !test_only {
+                    if surface.shows_tile()
+                        && let Some(compositor) = drm.compositors().get(crtc)
+                    {
+                        // The compositor of a tile does not read scale and transform
+                        // from its output, which advertises the whole combined mode.
+                        compositor
+                            .lock()
+                            .unwrap()
+                            .set_output_mode_source(surface.output_mode_source());
+                    }
+
                     if !surface.is_active() {
                         let mut planes = drm
                             .device()
@@ -1191,7 +1225,7 @@ impl KmsGuard<'_> {
                                     *crtc,
                                     *mode,
                                     &[conn],
-                                    &surface.output,
+                                    surface.output_mode_source(),
                                     Some(planes.clone()),
                                     &mut renderer,
                                     &elements,
@@ -1254,6 +1288,12 @@ impl KmsGuard<'_> {
                             surface.use_adaptive_sync(AdaptiveSync::Disabled);
                             surface.output.config_mut().vrr = AdaptiveSync::Disabled;
                             surface.output.set_adaptive_sync(AdaptiveSync::Disabled);
+                            // A combined output can only use adaptive sync if every
+                            // tile can.
+                            if let Some(primary) = surface.output.tile_primary() {
+                                primary.config_mut().vrr = AdaptiveSync::Disabled;
+                                primary.set_adaptive_sync(AdaptiveSync::Disabled);
+                            }
                         }
                     } else {
                         let vrr = output_config.0.vrr;
@@ -1300,6 +1340,20 @@ impl KmsGuard<'_> {
                         drm.use_mode(&surface.crtc, *mode, &mut renderer, &elements)
                             .context("Failed to apply new mode")?;
                     }
+                }
+            }
+
+            // Tiles of a combined output that cannot use adaptive sync switched their
+            // output off above. The remaining tiles have to follow.
+            for surface in device.inner.surfaces.values_mut() {
+                if surface.output.adaptive_sync() != AdaptiveSync::Disabled
+                    && surface
+                        .output
+                        .tile_primary()
+                        .is_some_and(|primary| primary.adaptive_sync() == AdaptiveSync::Disabled)
+                {
+                    surface.use_adaptive_sync(AdaptiveSync::Disabled);
+                    surface.output.set_adaptive_sync(AdaptiveSync::Disabled);
                 }
             }
 

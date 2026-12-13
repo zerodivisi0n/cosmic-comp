@@ -5,7 +5,6 @@ use smithay::output::Output;
 use crate::{
     backend::kms::Surface,
     state::{BackendData, State},
-    utils::prelude::OutputExt,
     wayland::protocols::output_power::{
         OutputPowerHandler, OutputPowerState, delegate_output_power,
     },
@@ -45,14 +44,13 @@ fn kms_surfaces(state: &mut State) -> impl Iterator<Item = &mut Surface> {
     .flatten()
 }
 
-// Get KMS `Surface` for output, and for all outputs mirroring it
+// Get KMS `Surface` for output, and for all surfaces drawing for it: its mirrors and
+// the tiles of a combined output
 fn kms_surfaces_for_output<'a>(
     state: &'a mut State,
     output: &'a Output,
 ) -> impl Iterator<Item = &'a mut Surface> + 'a {
-    kms_surfaces(state).filter(move |surface| {
-        surface.output == *output || surface.output.mirroring().as_ref() == Some(output)
-    })
+    kms_surfaces(state).filter(move |surface| surface.draws_output(output))
 }
 
 // Get KMS `Surface` for output
