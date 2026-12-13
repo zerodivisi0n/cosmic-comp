@@ -1093,10 +1093,9 @@ impl InnerDevice {
             tile::TileSource::Connectors(names) => {
                 let mut infos = Vec::new();
                 for (index, name) in names.iter().enumerate() {
-                    let Some((conn, output)) = self
-                        .outputs
+                    let Some(conn) = connectors
                         .iter()
-                        .find(|(_, output)| output.name() == *name)
+                        .find(|conn| self.outputs[conn].name() == *name)
                     else {
                         warn!("COSMIC_COMBINE_OUTPUTS: There is no connector {name}");
                         continue;
@@ -1108,7 +1107,7 @@ impl InnerDevice {
                     let (w, h) = mode.size();
                     infos.push((
                         *conn,
-                        output.clone(),
+                        self.outputs[conn].clone(),
                         TileInfo {
                             group_id: 1,
                             max_h_tiles: names.len() as u32,

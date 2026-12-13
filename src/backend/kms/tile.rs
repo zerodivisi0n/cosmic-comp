@@ -180,6 +180,15 @@ impl TileGroup {
         if count as usize != tiles.len() {
             return None;
         }
+        // Both the raw panel and each tile offset must fit in physical coordinates.
+        origin
+            .size
+            .w
+            .checked_mul(origin.max_h_tiles.try_into().ok()?)?;
+        origin
+            .size
+            .h
+            .checked_mul(origin.max_v_tiles.try_into().ok()?)?;
 
         let mut locations = vec![false; tiles.len()];
         let mut group = Vec::with_capacity(tiles.len());
@@ -189,6 +198,7 @@ impl TileGroup {
                 && info.max_v_tiles == origin.max_v_tiles
                 && info.size == origin.size;
             if !same_layout
+                || group.iter().any(|tile: &Tile| tile.connector == connector)
                 || info.loc_h_tile >= origin.max_h_tiles
                 || info.loc_v_tile >= origin.max_v_tiles
             {
@@ -909,6 +919,18 @@ mod test {
         set_tile_state(&right, TileState::None);
         assert_eq!(tile_state(&right), TileState::None);
         assert!(TileRenderInfo::for_output(&right).is_none());
+    }
+
+    #[test]
+    fn reject_repeated_connector_and_overflow() {
+        let origin = output("DP-1");
+        let right = output("DP-2");
+        let mut a = info((0, 0), (2, 1));
+        let mut b = info((1, 0), (2, 1));
+        assert!(group(&[(1, origin.clone(), a), (1, origin.clone(), b)]).is_none());
+        a.size.w = i32::MAX;
+        b.size.w = i32::MAX;
+        assert!(group(&[(1, origin, a), (2, right, b)]).is_none());
     }
 
     #[test]
