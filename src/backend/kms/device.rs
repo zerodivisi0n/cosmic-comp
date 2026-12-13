@@ -3,7 +3,7 @@
 use crate::{
     backend::{
         kms::render::gles::GbmGlowBackend,
-        render::{CLEAR_COLOR, CursorMode, GlMultiRenderer, init_shaders, output_elements},
+        render::{CLEAR_COLOR, GlMultiRenderer, init_shaders},
     },
     config::{CompTransformDef, EdidProduct, ScreenFilter},
     shell::Shell,
@@ -959,17 +959,13 @@ impl LockedDevice<'_> {
             for (crtc, compositor) in self.drm.compositors().iter() {
                 let (elements, dpms) = match output_map.get(crtc) {
                     Some((output, dpms)) => (
-                        output_elements(
-                            Some(&self.inner.render_node),
+                        super::crtc_elements(
+                            &self.inner.render_node,
                             renderer,
                             shell,
                             now,
                             output,
-                            CursorMode::All,
-                            None,
-                            None,
-                        )
-                        .with_context(|| "Failed to render outputs")?,
+                        )?,
                         *dpms,
                     ),
                     None => (Vec::new(), true),

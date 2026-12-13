@@ -24,7 +24,9 @@ use smithay::{
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{glow::GlowRenderer, multigpu::GpuManager},
+        renderer::{
+            element::utils::RelocateRenderElement, glow::GlowRenderer, multigpu::GpuManager,
+        },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
@@ -43,7 +45,7 @@ use smithay::{
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
         wayland_server::{Client, DisplayHandle},
     },
-    utils::{Clock, DevPath, Monotonic, Size},
+    utils::{Clock, DevPath, Monotonic, Size, Time},
     wayland::{
         dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
@@ -70,7 +72,41 @@ use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
 
-use super::render::{CLEAR_COLOR, CursorMode, output_elements};
+use super::render::{
+    CLEAR_COLOR, CursorMode, GlMultiRenderer, element::CosmicElement, output_elements,
+};
+
+/// Mode changes and plane reconfiguration can cause an immediate repaint
+/// outside the surface thread. Use the same scene and tile origin there.
+fn crtc_elements<'a>(
+    node: &DrmNode,
+    renderer: &mut GlMultiRenderer<'a>,
+    shell: &Arc<parking_lot::RwLock<Shell>>,
+    now: Time<Monotonic>,
+    output: &Output,
+) -> Result<Vec<RelocateRenderElement<CosmicElement<GlMultiRenderer<'a>>>>> {
+    let tile = tile::TileRenderInfo::for_output(output);
+    let panel = tile.as_ref().map_or(output, |tile| &tile.output);
+    let origin = tile
+        .as_ref()
+        .map(|tile| tile.region(panel.current_transform()).loc)
+        .unwrap_or_default();
+    let elements = output_elements(
+        Some(node),
+        renderer,
+        shell,
+        now,
+        panel,
+        CursorMode::All,
+        None,
+        None,
+    )
+    .context("Failed to render outputs")?;
+    Ok(elements
+        .into_iter()
+        .map(|element| tile::relocate(element, origin))
+        .collect())
+}
 
 #[derive(Debug)]
 pub struct KmsState {
@@ -1205,17 +1241,13 @@ impl KmsGuard<'_> {
 
                             let mut elements = DrmOutputRenderElements::default();
                             for (crtc, output) in output_map.iter() {
-                                let output_elements = output_elements(
-                                    Some(&device.inner.render_node),
+                                let output_elements = crtc_elements(
+                                    &device.inner.render_node,
                                     &mut renderer,
                                     &shell,
                                     now,
                                     output,
-                                    CursorMode::All,
-                                    None,
-                                    None,
-                                )
-                                .with_context(|| "Failed to render outputs")?;
+                                )?;
 
                                 elements.add_output(crtc, CLEAR_COLOR, output_elements);
                             }
@@ -1322,17 +1354,13 @@ impl KmsGuard<'_> {
 
                         let mut elements = DrmOutputRenderElements::default();
                         for (crtc, output) in output_map.iter() {
-                            let output_elements = output_elements(
-                                Some(&device.inner.render_node),
+                            let output_elements = crtc_elements(
+                                &device.inner.render_node,
                                 &mut renderer,
                                 &shell,
                                 now,
                                 output,
-                                CursorMode::All,
-                                None,
-                                None,
-                            )
-                            .with_context(|| "Failed to render outputs")?;
+                            )?;
 
                             elements.add_output(crtc, CLEAR_COLOR, output_elements);
                         }
@@ -1381,17 +1409,13 @@ impl KmsGuard<'_> {
 
                 let mut elements = DrmOutputRenderElements::default();
                 for (crtc, output) in output_map.iter() {
-                    let output_elements = output_elements(
-                        Some(&device.inner.render_node),
+                    let output_elements = crtc_elements(
+                        &device.inner.render_node,
                         &mut renderer,
                         &shell,
                         now,
                         output,
-                        CursorMode::All,
-                        None,
-                        None,
-                    )
-                    .with_context(|| "Failed to render outputs")?;
+                    )?;
 
                     elements.add_output(crtc, CLEAR_COLOR, output_elements);
                 }

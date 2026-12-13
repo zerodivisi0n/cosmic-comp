@@ -20,9 +20,13 @@
 use anyhow::{Context, Result};
 use cosmic_comp_config::output::comp::{OutputConfig, OutputState};
 use smithay::{
+    backend::renderer::element::{
+        Element,
+        utils::{Relocate, RelocateRenderElement},
+    },
     output::{Mode, Output, WeakOutput},
     reexports::drm::control::{Device as ControlDevice, ModeTypeFlags, connector, property},
-    utils::{Physical, Rectangle, Size, Transform},
+    utils::{Physical, Point, Rectangle, Size, Transform},
 };
 use std::sync::Mutex;
 
@@ -517,9 +521,15 @@ impl TileRenderInfo {
     /// The picture is laid out like the combined output. The compositor draws it onto
     /// the panel with the inverse of `transform`, the output's current transform; this
     /// undoes that for the rectangle of the tile.
-    pub fn crop(&self, transform: Transform) -> Rectangle<i32, Physical> {
+    pub fn region(&self, transform: Transform) -> Rectangle<i32, Physical> {
         invert_transform_rect_in(transform.invert(), self.rect, &self.panel)
     }
+}
+
+/// Translate in physical pixels after scaling. Smithay clips against the CRTC
+/// and forwards cursor kind and underlying storage through the relocation.
+pub fn relocate<E: Element>(element: E, origin: Point<i32, Physical>) -> RelocateRenderElement<E> {
+    RelocateRenderElement::from_element(element, (-origin.x, -origin.y), Relocate::Relative)
 }
 
 /// The rectangle within `area` that `transform` maps onto `rect`.
@@ -797,7 +807,7 @@ mod test {
     }
 
     #[test]
-    fn test_tile_crop() {
+    fn test_tile_regions() {
         let output = output("output");
         let group = group(&[
             (1, output.clone(), info((0, 0), (2, 2))),
@@ -829,7 +839,12 @@ mod test {
                         rect: group.rect(tile.h_loc, tile.v_loc),
                         primary: tile.h_loc == 0 && tile.v_loc == 0,
                     };
-                    let crop = render.crop(transform);
+                    let crop = render.region(transform);
+                    // DrmCompositor applies the inverse transform to the raw CRTC mode.
+                    assert_eq!(
+                        crop.size,
+                        transform.invert().transform_size(group.tile_size)
+                    );
 
                     // Placing the cropped picture on the tile the way the compositor
                     // places elements on an output with this transform shows exactly
@@ -867,7 +882,7 @@ mod test {
             rect: group.rect(1, 0),
             primary: false,
         };
-        assert_eq!(render.crop(Transform::Normal), group.rect(1, 0));
+        assert_eq!(render.region(Transform::Normal), group.rect(1, 0));
     }
 
     fn pair(origin: &Output, right: &Output) -> TileGroup {
@@ -938,6 +953,138 @@ mod test {
         a.size.w = i32::MAX;
         b.size.w = i32::MAX;
         assert!(group(&[(1, origin, a), (2, right, b)]).is_none());
+    }
+
+    #[test]
+    fn cursor_and_window_cross_the_seam() {
+        use smithay::backend::renderer::{
+            damage::OutputDamageTracker,
+            element::{
+                Element, Kind,
+                solid::{SolidColorBuffer, SolidColorRenderElement},
+            },
+        };
+        let panel = (5120, 2160);
+        let tile = (2560, 2160);
+        let scale = 1.5;
+        let mut full = OutputDamageTracker::new(panel, scale, Transform::Normal);
+        let mut left = OutputDamageTracker::new(tile, scale, Transform::Normal);
+        let mut right = OutputDamageTracker::new(tile, scale, Transform::Normal);
+        let buffer = SolidColorBuffer::new((32, 32), [1.; 4]);
+        for kind in [Kind::Cursor, Kind::ScanoutCandidate] {
+            for (x, left_width) in [(2400, 48), (2540, 20), (2560, 0), (2800, 0)] {
+                let elem = SolidColorRenderElement::from_buffer(&buffer, (x, 0), scale, 1., kind);
+                let scene = [&elem];
+                let (_, states) = full.damage_output(1, &scene).unwrap();
+                assert_eq!(states.states[elem.id()].visible_area, 48 * 48);
+                for (tracker, start, width) in [
+                    (&mut left, 0, left_width),
+                    (&mut right, 2560, 48 - left_width),
+                ] {
+                    let local = super::relocate(&elem, (start, 0).into());
+                    assert_eq!(local.kind(), kind);
+                    assert_eq!(local.id(), elem.id());
+                    assert_eq!(local.geometry(scale.into()).loc.x, x - start);
+                    let (_, states) = tracker.damage_output(1, &[local]).unwrap();
+                    assert_eq!(
+                        states
+                            .states
+                            .get(elem.id())
+                            .map_or(0, |state| state.visible_area),
+                        width * 48
+                    );
+                }
+            }
+        }
+    }
+
+    // Exercise Smithay clipping and rendering without requiring a DRM device.
+    #[test]
+    fn stitched_tiles_match_single_framebuffer() {
+        use smithay::backend::{
+            allocator::Fourcc,
+            renderer::{
+                Bind, ExportMem, Offscreen,
+                damage::OutputDamageTracker,
+                element::{
+                    Kind, RenderElement,
+                    solid::{SolidColorBuffer, SolidColorRenderElement},
+                },
+                pixman::PixmanRenderer,
+            },
+        };
+
+        fn draw(
+            size: Size<i32, Physical>,
+            transform: Transform,
+            elements: &[impl RenderElement<PixmanRenderer>],
+        ) -> Vec<u8> {
+            let mut renderer = PixmanRenderer::new().unwrap();
+            let buffer = size.to_logical(1).to_buffer(1, Transform::Normal);
+            let format = Fourcc::Argb8888;
+            let mut image = renderer.create_buffer(format, buffer).unwrap();
+            let mut fb = renderer.bind(&mut image).unwrap();
+            OutputDamageTracker::new(size, 1.5, transform)
+                .render_output(&mut renderer, &mut fb, 0, elements, [0., 0., 0., 1.])
+                .unwrap();
+            let mapping = renderer
+                .copy_framebuffer(&fb, Rectangle::from_size(buffer), format)
+                .unwrap();
+            renderer.map_texture(&mapping).unwrap().to_vec()
+        }
+
+        let panel = (24, 16).into();
+        let tile = (12, 16).into();
+        let scene = [
+            SolidColorRenderElement::from_buffer(
+                &SolidColorBuffer::new((4, 4), [0., 1., 0., 1.]),
+                (7, 6),
+                1.5,
+                1.,
+                Kind::Cursor,
+            ),
+            SolidColorRenderElement::from_buffer(
+                &SolidColorBuffer::new((10, 11), [1., 0., 0., 1.]),
+                (3, 5),
+                1.5,
+                1.,
+                Kind::ScanoutCandidate,
+            ),
+        ];
+        for transform in [
+            Transform::Normal,
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ] {
+            let full = draw(panel, transform, &scene);
+            let halves = [0, 12].map(|x| {
+                let info = TileRenderInfo {
+                    output: output("panel"),
+                    panel,
+                    rect: Rectangle::new((x, 0).into(), tile),
+                    primary: x == 0,
+                };
+                let local = scene
+                    .each_ref()
+                    .map(|elem| super::relocate(elem, info.region(transform).loc));
+                draw(tile, transform, &local)
+            });
+            for (row, full_row) in full.chunks_exact(24 * 4).enumerate() {
+                let start = row * 12 * 4;
+                for (expected, half) in full_row.chunks_exact(12 * 4).zip(&halves) {
+                    assert_eq!(
+                        expected,
+                        &half[start..start + 12 * 4],
+                        "{transform:?}, row {row}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
