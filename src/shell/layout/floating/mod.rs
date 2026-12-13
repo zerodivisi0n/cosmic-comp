@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cosmic_comp_config::AppearanceConfig;
+use cosmic_comp_config::{AppearanceConfig, workspace::OutputMatch};
 use cosmic_settings_config::shortcuts::action::ResizeDirection;
 use keyframe::{
     ease,
@@ -33,7 +33,7 @@ use crate::{
     shell::{
         CosmicSurface, Direction, ManagedLayer, MoveResult, ResizeMode,
         element::{
-            CosmicMapped, CosmicMappedRenderElement, CosmicWindow, MaximizedState,
+            CosmicMapped, CosmicMappedKey, CosmicMappedRenderElement, CosmicWindow, MaximizedState,
             resize_indicator::ResizeIndicator,
             stack::{CosmicStackRenderElement, MoveResult as StackMoveResult, TAB_HEIGHT},
             window::CosmicWindowRenderElement,
@@ -43,6 +43,7 @@ use crate::{
             target::{KeyboardFocusTarget, PointerFocusTarget},
         },
         grabs::{GrabStartData, ReleaseMode, ResizeEdge},
+        workspace::{output_match_for_output, output_matches},
     },
     state::State,
     utils::{prelude::*, tween::EaseRectangle},
@@ -61,12 +62,24 @@ const SHAKE_AMPLITUDE: f32 = 10.0;
 pub struct FloatingLayout {
     pub(crate) space: Space<CosmicMapped>,
     last_output_size: Size<i32, Local>,
+    was_combined: bool,
+    detached_panel: Option<PanelLayout>,
     spawn_order: Vec<CosmicMapped>,
     animations: HashMap<CosmicMapped, Animation>,
     hovered_stack: Option<(CosmicMapped, Rectangle<i32, Local>)>,
     dirty: AtomicBool,
     pub theme: cosmic::Theme,
     pub appearance: AppearanceConfig,
+}
+
+/// A panel can shrink to a single stream before it disappears, or return
+/// as one stream before the rest arrive. Scaling and clamping through those
+/// intermediate work areas loses the original positions on the far tile.
+#[derive(Debug)]
+struct PanelLayout {
+    output: OutputMatch,
+    size: Size<i32, Local>,
+    windows: HashMap<CosmicMappedKey, Rectangle<i32, Local>>,
 }
 
 #[derive(Debug)]
@@ -300,6 +313,7 @@ impl FloatingLayout {
         let mut layout = Self {
             theme,
             last_output_size: output.geometry().size.as_local(),
+            was_combined: output.tile_group().is_some(),
             appearance,
             ..Default::default()
         };
@@ -307,8 +321,48 @@ impl FloatingLayout {
         layout
     }
 
-    pub fn set_output(&mut self, output: &Output) {
+    fn remember_panel(&mut self, output: &Output) {
+        if !std::mem::take(&mut self.was_combined) {
+            return;
+        }
+        let windows = self
+            .space
+            .elements()
+            .filter(|w| !w.is_maximized(true) && w.floating_tiled.lock().unwrap().is_none())
+            .filter_map(|w| Some((w.key(), self.space.element_geometry(w)?.as_local())))
+            .collect();
+        self.detached_panel = Some(PanelLayout {
+            output: output_match_for_output(output),
+            size: self.last_output_size,
+            windows,
+        });
+    }
+
+    fn update_panel(
+        &mut self,
+        output: &Output,
+        output_size: Size<i32, Local>,
+    ) -> Option<PanelLayout> {
+        if output.tile_group().is_some() {
+            self.was_combined = true;
+            self.detached_panel.take().filter(|panel| {
+                panel.size == output_size && output_matches(&panel.output, output, false)
+            })
+        } else {
+            // The origin connector may have stayed mapped throughout.
+            self.remember_panel(output);
+            None
+        }
+    }
+
+    pub fn set_output(&mut self, output: &Output, explicit: bool) {
         let old_output = self.space.outputs().next().unwrap().clone();
+        if explicit {
+            self.detached_panel = None;
+            self.was_combined = false;
+        } else if old_output != *output {
+            self.remember_panel(&old_output);
+        }
         self.space.unmap_output(&old_output);
         self.space.map_output(output, (0, 0));
 
@@ -755,6 +809,9 @@ impl FloatingLayout {
             *window.last_geometry.lock().unwrap() = Some(mapped_geometry);
         }
 
+        if let Some(panel) = &mut self.detached_panel {
+            panel.windows.remove(&window.key());
+        }
         self.space.unmap_elem(window);
         if let Some(pos) = self.spawn_order.iter().position(|w| w == window) {
             self.spawn_order.truncate(pos);
@@ -970,6 +1027,9 @@ impl FloatingLayout {
         if seat.get_pointer().is_some() {
             let location = self.space.element_location(mapped)?.as_local();
             let size = mapped.geometry().size;
+            if let Some(panel) = &mut self.detached_panel {
+                panel.windows.remove(&mapped.key());
+            }
             mapped.moved_since_mapped.store(true, Ordering::SeqCst);
 
             Some(grabs::ResizeSurfaceGrab::new(
@@ -1385,6 +1445,7 @@ impl FloatingLayout {
         let output = self.space.outputs().next().unwrap().clone();
         let output_size = output.geometry().size.as_local();
         let old_output_size = Some(self.last_output_size).filter(|size| *size != output_size);
+        let returning = self.update_panel(&output, output_size);
 
         let geometry = layer_map_for_output(&output)
             .non_exclusive_zone()
@@ -1403,8 +1464,22 @@ impl FloatingLayout {
 
             let window_geometry = if mapped.is_maximized(true) {
                 geometry
+            } else if let Some(saved) = returning
+                .as_ref()
+                .and_then(|panel| panel.windows.get(&mapped.key()))
+                && mapped.floating_tiled.lock().unwrap().is_none()
+            {
+                *saved
             } else {
                 prev.map(|mut rect| {
+                    // A second layout pass can run before the client commits
+                    // the size we just restored on the combined output.
+                    if self.was_combined
+                        && !mapped.latest_size_committed()
+                        && let Some(size) = mapped.last_server_size()
+                    {
+                        rect.size = size.as_local();
+                    }
                     if let Some(old_size) = old_output_size {
                         rect = Rectangle::new(
                             Point::new(
@@ -1760,5 +1835,74 @@ impl FloatingLayout {
     fn gaps(&self) -> (i32, i32) {
         let g = self.theme.cosmic().gaps;
         (g.0 as i32, g.1 as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::kms::tile::{
+        TileState, set_tile_state,
+        test::{output, pair},
+    };
+    use smithay::output::{Mode, Scale};
+
+    fn panel(name: &str) -> Output {
+        let origin = output(name);
+        let right = output("DP-2");
+        let group = pair(&origin, &right);
+        let mode = Mode {
+            size: group.size(),
+            refresh: 59_978,
+        };
+        set_tile_state(&origin, TileState::Group(group));
+        origin.change_current_state(Some(mode), None, Some(Scale::Fractional(1.75)), None);
+        origin
+    }
+
+    #[test]
+    fn panel_layout_survives_partial_streams_and_laptop_fallback() {
+        let original = panel("DP-1");
+        let size = original.geometry().size.as_local();
+        let mut layout = FloatingLayout::new(Default::default(), Default::default(), &original);
+        // DP-2 disappears first, so the existing DP-1 changes size in place.
+        set_tile_state(&original, TileState::Incomplete);
+        original.change_current_state(
+            Some(Mode {
+                size: (2560, 2160).into(),
+                refresh: 59_978,
+            }),
+            None,
+            None,
+            None,
+        );
+        layout.recalculate();
+        assert_eq!(layout.detached_panel.as_ref().unwrap().size, size);
+        let internal = output("eDP-1");
+        layout.set_output(&internal, false);
+        // The intermediate output must not replace the original snapshot.
+        let returning = panel("DP-1");
+        assert!(layout.update_panel(&returning, size).is_some());
+        assert!(layout.update_panel(&returning, size).is_none());
+    }
+
+    #[test]
+    fn panel_layout_respects_output_size_and_explicit_moves() {
+        let original = panel("DP-1");
+        let size = original.geometry().size.as_local();
+        let internal = output("eDP-1");
+        for (destination, new_size, explicit) in [
+            (panel("DP-3"), size, false),
+            (panel("DP-1"), (2560, 1080).into(), false),
+            (panel("DP-1"), size, true),
+        ] {
+            let mut layout = FloatingLayout::new(Default::default(), Default::default(), &original);
+            layout.set_output(&internal, false);
+            assert!(layout.detached_panel.is_some());
+            if explicit {
+                layout.set_output(&output("HDMI-1"), true);
+            }
+            assert!(layout.update_panel(&destination, new_size).is_none());
+        }
     }
 }

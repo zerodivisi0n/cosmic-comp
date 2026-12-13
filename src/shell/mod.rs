@@ -608,7 +608,7 @@ impl WorkspaceSet {
     }
 
     fn set_output(&mut self, new_output: &Output, explicit: bool) {
-        self.sticky_layer.set_output(new_output);
+        self.sticky_layer.set_output(new_output, explicit);
         for window in self.sticky_layer.windows() {
             toplevel_leave_output(&window, &self.output);
             toplevel_enter_output(&window, new_output);

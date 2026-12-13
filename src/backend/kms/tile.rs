@@ -907,7 +907,7 @@ pub(crate) mod test {
         assert_eq!(render.region(Transform::Normal), group.rect(1, 0));
     }
 
-    fn pair(origin: &Output, right: &Output) -> TileGroup {
+    pub(crate) fn pair(origin: &Output, right: &Output) -> TileGroup {
         group(&[
             (1, origin.clone(), info((0, 0), (2, 1))),
             (2, right.clone(), info((1, 0), (2, 1))),

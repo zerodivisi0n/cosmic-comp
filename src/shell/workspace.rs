@@ -81,16 +81,20 @@ pub fn random_workspace_id() -> String {
     format!("{:x}", id)
 }
 
-fn output_match_for_output(output: &Output) -> OutputMatch {
+pub(super) fn output_match_for_output(output: &Output) -> OutputMatch {
     OutputMatch {
         name: output.name(),
         edid: output.edid().cloned(),
     }
 }
 
-// If `disambguate` is true, check that edid *and* connector name match.
+// If `disambiguate` is true, check that edid *and* connector name match.
 // Otherwise, match only edid (if it exists)
-fn output_matches(output_match: &OutputMatch, output: &Output, disambiguate: bool) -> bool {
+pub(super) fn output_matches(
+    output_match: &OutputMatch,
+    output: &Output,
+    disambiguate: bool,
+) -> bool {
     if output_match.edid.as_ref() != output.edid() {
         false
     } else if disambiguate || output_match.edid.is_none() {
@@ -604,7 +608,7 @@ impl Workspace {
     // to this output, so previous outputs it was on can be forgotten.
     pub fn set_output(&mut self, output: &Output, explicit: bool) {
         self.tiling_layer.set_output(output);
-        self.floating_layer.set_output(output);
+        self.floating_layer.set_output(output, explicit);
         for mapped in self.mapped() {
             for (surface, _) in mapped.windows() {
                 toplevel_leave_output(&surface, &self.output);
