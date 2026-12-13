@@ -1152,7 +1152,7 @@ impl InnerDevice {
                         changes.hidden.push(output);
                     }
                 }
-                TileState::None => {
+                TileState::None | TileState::Incomplete => {
                     // The output stands on its own again.
                     let position = output.config().position;
                     populate_modes(drm, &output, conn, true, position)
@@ -1511,9 +1511,8 @@ fn log_tile_group(message: &str, group: &tile::TileGroup) {
 
 /// Groups connectors by the tile group they report and validates every group.
 ///
-/// Returns the role each connector takes in a valid group that has at least one
-/// combined mode. Connectors of any other group are left out and stay separate
-/// outputs.
+/// Complete groups with a shared mode are combined. Incomplete groups stay
+/// separate and are marked so the saved panel mode can be restored later.
 fn grouped_tiles(
     drm: &impl ControlDevice,
     infos: Vec<(connector::Handle, Output, TileInfo)>,
@@ -1527,7 +1526,18 @@ fn grouped_tiles(
             .partition(|(_, _, info)| info.group_id == group_id);
         rest = others;
 
-        // A single tile needs no combining.
+        // The streams of a single cable can arrive in separate hotplug events.
+        let info = members[0].2;
+        if info
+            .max_h_tiles
+            .checked_mul(info.max_v_tiles)
+            .is_some_and(|count| members.len() < count as usize)
+        {
+            for (conn, _, _) in members {
+                states.insert(conn, TileState::Incomplete);
+            }
+            continue;
+        }
         if members.len() < 2 {
             continue;
         }
@@ -1673,6 +1683,34 @@ pub fn scale_from_dpi(dpi: f64, step_size: u32, shorter_px: u16) -> f64 {
 #[cfg(test)]
 mod test {
     use super::{calculate_scale, connector::Interface};
+
+    #[test]
+    fn incomplete_panel_accepts_either_stream_first() {
+        use super::{TileInfo, TileState, connector, grouped_tiles, tile};
+        use smithay::reexports::drm;
+        use std::{
+            num::NonZeroU32,
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        struct NoDevice;
+        impl AsFd for NoDevice {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                panic!("An incomplete group must not query combined modes")
+            }
+        }
+        impl drm::Device for NoDevice {}
+        impl drm::control::Device for NoDevice {}
+
+        let conn = connector::Handle::from(NonZeroU32::new(1).unwrap());
+        for column in [0, 1] {
+            let blob = format!("7:1:2:1:{column}:0:2560:2160");
+            let info = TileInfo::parse(blob.as_bytes()).unwrap();
+            let states =
+                grouped_tiles(&NoDevice, vec![(conn, tile::test::output("DP-1"), info)]).unwrap();
+            assert_eq!(states[&conn], TileState::Incomplete);
+        }
+    }
 
     #[test]
     fn test_scale() {

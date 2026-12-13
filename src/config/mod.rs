@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
+    backend::kms::tile,
     input::InputBackendId,
     shell::Shell,
     state::{BackendData, State},
@@ -477,8 +478,10 @@ impl Config {
                 .collect::<Vec<_>>();
 
             let mut found_outputs = Vec::new();
-            for (name, output_config) in infos.iter().map(|o| &o.connector).zip(configs) {
+            let mut temporary_mode = false;
+            for (name, mut output_config) in infos.iter().map(|o| &o.connector).zip(configs) {
                 let output = outputs.iter().find(|o| &o.name() == name).unwrap().clone();
+                temporary_mode |= tile::use_available_tile_mode(&output, &mut output_config);
                 let enabled = output_config.enabled.clone();
                 *output
                     .user_data()
@@ -542,7 +545,11 @@ impl Config {
             }
 
             output_state.update();
-            self.write_outputs(output_state.outputs());
+            // The complete panel has the same connector, make and model as its
+            // origin tile. Do not persist the transient layout over the user's.
+            if !temporary_mode {
+                self.write_outputs(output_state.outputs());
+            }
         } else {
             if outputs
                 .iter()

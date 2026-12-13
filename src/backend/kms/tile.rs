@@ -400,6 +400,25 @@ pub fn without_tile_mode(output: &Output, group: &TileGroup, config: &mut Output
     );
 }
 
+/// Retain the saved scale, transform and placement while only one stream is
+/// available. Sending the full panel mode to this CRTC would fail the entire
+/// configuration and reset all displays to defaults.
+pub fn use_available_tile_mode(output: &Output, config: &mut OutputConfig) -> bool {
+    if tile_state(output) != TileState::Incomplete
+        || output
+            .modes()
+            .iter()
+            .any(|mode| mode.size == config.mode.0.into())
+    {
+        return false;
+    }
+    let Some(mode) = output.preferred_mode() else {
+        return false;
+    };
+    config.mode = ((mode.size.w, mode.size.h), Some(mode.refresh as u32));
+    true
+}
+
 /// Makes `member`, a tile that is not shown to clients, follow the combined output.
 pub fn derive_member_config(group: &TileGroup, member: &mut OutputConfig, primary: &OutputConfig) {
     let max_bpc = member.max_bpc;
@@ -421,6 +440,9 @@ pub fn derive_member_config(group: &TileGroup, member: &mut OutputConfig, primar
 pub enum TileState {
     /// The output is not part of a tile group.
     None,
+    /// A stream of a panel whose other streams have not all arrived yet.
+    /// It is usable on its own, but shares a saved layout key with the panel.
+    Incomplete,
     /// The output stands for a whole panel and is the group's `(0, 0)` tile.
     Group(TileGroup),
     /// The output is a tile of the group that `primary` stands for. It is never
@@ -492,7 +514,7 @@ impl TileRenderInfo {
     /// What a surface for `output` draws, if `output` is part of a tile group.
     pub fn for_output(output: &Output) -> Option<Self> {
         match tile_state(output) {
-            TileState::None => None,
+            TileState::None | TileState::Incomplete => None,
             TileState::Group(group) => Some(Self {
                 panel: group.size(),
                 rect: group.rect(0, 0),
@@ -551,11 +573,11 @@ fn invert_transform_rect_in(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::{
         TileGroup, TileInfo, TileMode, TileRenderInfo, TileSource, TileState, combine_modes,
         derive_member_config, parse_combine_outputs, set_combined_modes, set_tile_state,
-        tile_group, tile_primary, tile_state, without_tile_mode,
+        tile_group, tile_primary, tile_state, use_available_tile_mode, without_tile_mode,
     };
     use cosmic_comp_config::output::comp::{AdaptiveSync, OutputConfig, OutputState, TransformDef};
     use smithay::{
@@ -565,7 +587,7 @@ mod test {
     };
     use std::num::NonZeroU32;
 
-    fn output(name: &str) -> Output {
+    pub(crate) fn output(name: &str) -> Output {
         Output::new(
             name.into(),
             PhysicalProperties {
@@ -1085,6 +1107,48 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn panel_config_survives_partial_hotplug() {
+        let origin = output("DP-1");
+        let tile = Mode {
+            size: (2560, 2160).into(),
+            refresh: 59_978,
+        };
+        origin.add_mode(tile);
+        origin.set_preferred(tile);
+        let saved = OutputConfig {
+            mode: ((5120, 2160), Some(59_978)),
+            scale: 1.75,
+            position: (1920, 0),
+            transform: TransformDef::_90,
+            ..Default::default()
+        };
+        let mut current = saved.clone();
+        assert!(!use_available_tile_mode(&origin, &mut current));
+        set_tile_state(&origin, TileState::Incomplete);
+        assert!(use_available_tile_mode(&origin, &mut current));
+        assert_eq!(
+            current,
+            OutputConfig {
+                mode: ((2560, 2160), Some(59_978)),
+                ..saved.clone()
+            }
+        );
+        assert!(!use_available_tile_mode(&origin, &mut current));
+        let right = output("DP-2");
+        let group = pair(&origin, &right);
+        set_tile_state(&origin, TileState::Group(group.clone()));
+        set_combined_modes(
+            &origin,
+            &[Mode {
+                size: group.size(),
+                refresh: tile.refresh,
+            }],
+        );
+        without_tile_mode(&origin, &group, &mut current);
+        assert_eq!(current, saved);
     }
 
     #[test]
